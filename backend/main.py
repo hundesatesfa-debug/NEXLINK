@@ -30,6 +30,7 @@ app.add_middleware(
 sessions = SessionManager()
 relay_manager = UdpRelayManager(port_start=RELAY_PORT_START, port_end=RELAY_PORT_END)
 connections: Dict[str, WebSocket] = {}
+tunnel_streams: Dict[str, Dict[str, WebSocket]] = {}
 
 
 def _extract_client_ip(headers, client_host: Optional[str]) -> str:
@@ -120,15 +121,19 @@ async def signaling_ws(websocket: WebSocket, client_id: str) -> None:
                     wg_pubkey=wg_pubkey,
                     stun_endpoint=msg.get("stun_endpoint"),
                     can_forward_packets=bool(msg.get("can_forward_packets", True)),
+                    forwarding_mode=msg.get("forwarding_mode") or (
+                        "wireguard_l3" if msg.get("platform") == "windows" else "userspace_proxy"
+                    ),
                     bandwidth_limit_mbps=int(msg.get("bandwidth_limit_mbps", 50)),
                 )
                 await websocket.send_json({
                     "type": "provider_registered",
                     "session_code": sess.session_code,
                     "provider_tunnel_ip": sess.provider_tunnel_ip,
+                    "forwarding_mode": sess.forwarding_mode,
                     "expires_at": sess.expires_at,
                 })
-                logger.info("Registered provider %s with code %s", client_id, sess.session_code)
+                logger.info("Registered provider %s (%s) with code %s", client_id, sess.forwarding_mode, sess.session_code)
 
             elif msg_type == "request_access":
                 code = (msg.get("session_code") or "").strip().upper()
@@ -196,6 +201,7 @@ async def signaling_ws(websocket: WebSocket, client_id: str) -> None:
 
                 relay_host = _resolve_relay_host(websocket)
                 session_token = secrets.token_urlsafe(16)
+                sess.session_token = session_token
 
                 await _send_safe(
                     req.receiver_client_id,
@@ -205,6 +211,7 @@ async def signaling_ws(websocket: WebSocket, client_id: str) -> None:
                         "session_token": session_token,
                         "provider_name": sess.device_name,
                         "provider_platform": sess.platform,
+                        "forwarding_mode": sess.forwarding_mode,
                         "provider_wg_pubkey": sess.wg_pubkey,
                         "provider_direct_endpoint": sess.stun_endpoint,
                         "relay_endpoint": f"{relay_host}:{relay_pair.receiver_port}",
@@ -221,6 +228,7 @@ async def signaling_ws(websocket: WebSocket, client_id: str) -> None:
                         "type": "tunnel_authorized",
                         "session_code": sess.session_code,
                         "session_token": session_token,
+                        "forwarding_mode": sess.forwarding_mode,
                         "receiver_name": req.receiver_name,
                         "receiver_platform": req.receiver_platform,
                         "receiver_wg_pubkey": req.receiver_wg_pubkey,
@@ -258,6 +266,12 @@ async def _handle_disconnect(client_id: str) -> None:
     if sess is None:
         return
     relay_manager.release_pair(sess.session_code)
+    streams = tunnel_streams.pop(sess.session_code, {})
+    for ws in streams.values():
+        try:
+            await ws.close(1000, "Session terminated")
+        except Exception:
+            pass
     if sess.provider_client_id == client_id and sess.active_receiver:
         await _send_safe(
             sess.active_receiver.client_id,
@@ -268,3 +282,35 @@ async def _handle_disconnect(client_id: str) -> None:
             sess.provider_client_id,
             {"type": "peer_disconnected", "session_code": sess.session_code, "reason": "Receiver disconnected"},
         )
+
+
+@app.websocket("/ws/tunnel/{session_code}/{role}")
+async def userspace_tunnel_relay(websocket: WebSocket, session_code: str, role: str, token: str = "") -> None:
+    """
+    Authenticated binary frame relay for non-root Android userspace proxy forwarding
+    (Android Provider <-> Android/Windows Receiver). Rejects unauthorized tokens.
+    """
+    code = session_code.strip().upper()
+    sess = sessions.get_session(code)
+    if sess is None or role not in ("provider", "receiver") or not sess.session_token or token != sess.session_token:
+        await websocket.close(code=4403, reason="Unauthorized tunnel stream")
+        return
+
+    await websocket.accept()
+    peers = tunnel_streams.setdefault(code, {})
+    peers[role] = websocket
+    other_role = "receiver" if role == "provider" else "provider"
+    logger.info("Userspace tunnel stream joined: session=%s role=%s", code, role)
+
+    try:
+        while True:
+            payload = await websocket.receive_bytes()
+            other_ws = peers.get(other_role)
+            if other_ws is not None:
+                await other_ws.send_bytes(payload)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        peers.pop(role, None)
+        if not peers:
+            tunnel_streams.pop(code, None)

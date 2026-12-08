@@ -41,6 +41,8 @@ sealed interface SignalingEvent {
   data class AccessRejected(val reason: String) : SignalingEvent
   data class TunnelAuthorized(
     val sessionCode: String,
+    val sessionToken: String,
+    val forwardingMode: String,
     val receiverName: String,
     val receiverPlatform: String,
     val receiverWgPubkey: String,
@@ -131,6 +133,7 @@ class SignalingClient(private val scope: CoroutineScope) {
     wgPubkey: String,
     stunEndpoint: String?,
     canForwardPackets: Boolean,
+    forwardingMode: String,
     bandwidthLimitMbps: Int,
   ): Boolean {
     val payload =
@@ -143,6 +146,7 @@ class SignalingClient(private val scope: CoroutineScope) {
         put("wg_pubkey", wgPubkey)
         if (!stunEndpoint.isNullOrBlank()) put("stun_endpoint", stunEndpoint)
         put("can_forward_packets", canForwardPackets)
+        put("forwarding_mode", forwardingMode)
         put("bandwidth_limit_mbps", bandwidthLimitMbps)
       }
     return send(payload)
@@ -262,6 +266,7 @@ class SignalingClient(private val scope: CoroutineScope) {
               sessionToken = root["session_token"]?.jsonPrimitive?.content.orEmpty(),
               providerName = root["provider_name"]?.jsonPrimitive?.content ?: "Provider",
               providerPlatform = root["provider_platform"]?.jsonPrimitive?.content ?: "windows",
+              forwardingMode = root["forwarding_mode"]?.jsonPrimitive?.content ?: "wireguard_l3",
               providerWgPubkey = root["provider_wg_pubkey"]?.jsonPrimitive?.content.orEmpty(),
               providerDirectEndpoint = root["provider_direct_endpoint"]?.jsonPrimitive?.content,
               relayEndpoint = root["relay_endpoint"]?.jsonPrimitive?.content.orEmpty(),
@@ -280,6 +285,8 @@ class SignalingClient(private val scope: CoroutineScope) {
         "tunnel_authorized" ->
           SignalingEvent.TunnelAuthorized(
             sessionCode = root["session_code"]?.jsonPrimitive?.content.orEmpty(),
+            sessionToken = root["session_token"]?.jsonPrimitive?.content.orEmpty(),
+            forwardingMode = root["forwarding_mode"]?.jsonPrimitive?.content ?: "userspace_proxy",
             receiverName = root["receiver_name"]?.jsonPrimitive?.content ?: "Peer",
             receiverPlatform = root["receiver_platform"]?.jsonPrimitive?.content ?: "android",
             receiverWgPubkey = root["receiver_wg_pubkey"]?.jsonPrimitive?.content.orEmpty(),
@@ -309,6 +316,7 @@ class SignalingClient(private val scope: CoroutineScope) {
         connectionType = obj["connection_type"]?.jsonPrimitive?.content ?: "Unknown",
         locationLabel = obj["location_label"]?.jsonPrimitive?.content ?: "Remote",
         canForwardPackets = obj["can_forward_packets"]?.jsonPrimitive?.booleanOrNull ?: true,
+        forwardingMode = obj["forwarding_mode"]?.jsonPrimitive?.content ?: "wireguard_l3",
         bandwidthLimitMbps = obj["bandwidth_limit_mbps"]?.jsonPrimitive?.intOrNull ?: 50,
         isBusy = obj["is_busy"]?.jsonPrimitive?.booleanOrNull ?: false,
       )

@@ -48,12 +48,14 @@ class ProviderSession:
     wg_pubkey: str
     stun_endpoint: Optional[str]
     can_forward_packets: bool
+    forwarding_mode: str
     bandwidth_limit_mbps: int
     ttl_seconds: int
     created_at: float = field(default_factory=time.time)
     expires_at: float = 0.0
     provider_tunnel_ip: str = "10.66.0.1/24"
     assigned_receiver_ip: str = "10.66.0.2/32"
+    session_token: Optional[str] = None
     pending_requests: Dict[str, PendingRequest] = field(default_factory=dict)
     active_receiver: Optional[ActivePeer] = None
     relay_provider_port: Optional[int] = None
@@ -74,6 +76,7 @@ class ProviderSession:
             "connection_type": self.connection_type,
             "location_label": self.location_label,
             "can_forward_packets": self.can_forward_packets,
+            "forwarding_mode": self.forwarding_mode,
             "bandwidth_limit_mbps": self.bandwidth_limit_mbps,
             "is_busy": self.active_receiver is not None,
             "expires_at": self.expires_at,
@@ -109,6 +112,7 @@ class SessionManager:
         wg_pubkey: str,
         stun_endpoint: Optional[str],
         can_forward_packets: bool = True,
+        forwarding_mode: str = "wireguard_l3",
         bandwidth_limit_mbps: int = 50,
         ttl_seconds: Optional[int] = None,
     ) -> ProviderSession:
@@ -132,6 +136,7 @@ class SessionManager:
             wg_pubkey=wg_pubkey,
             stun_endpoint=stun_endpoint,
             can_forward_packets=can_forward_packets,
+            forwarding_mode=forwarding_mode,
             bandwidth_limit_mbps=max(1, min(bandwidth_limit_mbps, 500)),
             ttl_seconds=ttl_seconds or self.default_ttl_seconds,
         )

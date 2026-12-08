@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, Optional, Tuple
+from typing import Deque, Dict, Optional, Tuple
 
 logger = logging.getLogger("nexlink.relay")
 
@@ -33,23 +34,34 @@ class RelayPair:
     receiver_addr: Optional[Tuple[str, int]] = None
     bytes_from_provider: int = 0
     bytes_from_receiver: int = 0
+    _pending_for_provider: Deque[bytes] = field(default_factory=lambda: deque(maxlen=16))
+    _pending_for_receiver: Deque[bytes] = field(default_factory=lambda: deque(maxlen=16))
     _provider_proto: Optional[_RelayEndpointProtocol] = field(default=None, repr=False)
     _receiver_proto: Optional[_RelayEndpointProtocol] = field(default=None, repr=False)
 
     def handle_packet(self, side: str, data: bytes, addr: Tuple[str, int]) -> None:
-        # Ignore tiny keepalive probe if empty, still learn NAT mapping
         if side == "provider":
             self.provider_addr = addr
+            if self._pending_for_provider and self._provider_proto and self._provider_proto.transport:
+                while self._pending_for_provider:
+                    self._provider_proto.transport.sendto(self._pending_for_provider.popleft(), addr)
             self.bytes_from_provider += len(data)
-            if self.receiver_addr and self._receiver_proto and self._receiver_proto.transport:
-                if len(data) > 0:
+            if len(data) > 0:
+                if self.receiver_addr and self._receiver_proto and self._receiver_proto.transport:
                     self._receiver_proto.transport.sendto(data, self.receiver_addr)
+                else:
+                    self._pending_for_receiver.append(data)
         else:
             self.receiver_addr = addr
+            if self._pending_for_receiver and self._receiver_proto and self._receiver_proto.transport:
+                while self._pending_for_receiver:
+                    self._receiver_proto.transport.sendto(self._pending_for_receiver.popleft(), addr)
             self.bytes_from_receiver += len(data)
-            if self.provider_addr and self._provider_proto and self._provider_proto.transport:
-                if len(data) > 0:
+            if len(data) > 0:
+                if self.provider_addr and self._provider_proto and self._provider_proto.transport:
                     self._provider_proto.transport.sendto(data, self.provider_addr)
+                else:
+                    self._pending_for_provider.append(data)
 
     def close(self) -> None:
         if self._provider_proto and self._provider_proto.transport:

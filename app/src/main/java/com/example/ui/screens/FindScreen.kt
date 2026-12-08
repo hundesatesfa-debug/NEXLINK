@@ -339,11 +339,13 @@ private fun ProviderListingCard(
       ) {
         Text(
           text =
-            if (provider.canForwardPackets) "Full WireGuard L3 Gateway"
-            else "Signaling Only (No L3 NAT)",
+            if (provider.forwardingMode == "wireguard_l3" || provider.canForwardPackets)
+              "Full WireGuard L3 Gateway"
+            else "Userspace TCP+DNS Proxy (127.0.0.1:10808)",
           style = MaterialTheme.typography.labelMedium,
           color =
-            if (provider.canForwardPackets) MaterialTheme.colorScheme.secondary
+            if (provider.forwardingMode == "wireguard_l3" || provider.canForwardPackets)
+              MaterialTheme.colorScheme.secondary
             else MaterialTheme.colorScheme.tertiary,
         )
         Button(
@@ -432,7 +434,12 @@ private fun ConnectedTunnelCard(
           color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f),
         ) {
           Text(
-            text = if (phase.usingRelay) "UDP RELAY" else "DIRECT STUN",
+            text =
+              when {
+                phase.forwardingMode == "userspace_proxy" -> "SOCKS5 RELAY"
+                phase.usingRelay -> "UDP RELAY"
+                else -> "DIRECT STUN"
+              },
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.secondary,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -445,6 +452,24 @@ private fun ConnectedTunnelCard(
         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
+
+      if (phase.forwardingMode == "userspace_proxy") {
+        val socksPort = phase.localSocksPort ?: 10808
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(12.dp),
+          color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.12f),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.4f)),
+        ) {
+          Text(
+            text =
+              "Local SOCKS5 Proxy active on 127.0.0.1:$socksPort (TCP + remote DNS). Exit IP Check verifies via this proxy; external apps must target SOCKS5 until tun2socks/L3 is added.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.padding(10.dp),
+          )
+        }
+      }
 
       Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         TelemetryMetricCard(

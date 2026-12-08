@@ -109,13 +109,13 @@ fun ShareScreen(
           )
           Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-              text = "Non-Root Android Forwarding Limitation",
+              text = "Android Provider Engine (Userspace TCP + DNS)",
               style = MaterialTheme.typography.titleMedium,
               color = MaterialTheme.colorScheme.onSurface,
             )
             Text(
               text =
-                "Ordinary non-rooted Android devices cannot enable Linux kernel IPv4 forwarding or iptables NAT masquerading. This device can run signaling, session approval, and foreground relay control, while full L3 WireGuard internet forwarding (Phase 1) runs on the Windows Provider Gateway.",
+                "Non-rooted Android forwards receiver TCP streams and DNS lookups over your active Wi-Fi or Cellular uplink via AndroidForwarderEngine (RFC1918 LAN targets blocked). Receivers use SOCKS5 127.0.0.1:10808. Full-device WireGuard L3 forwarding (UDP/QUIC/ICMP) requires compiling android-wg-gateway with Go + NDK or using the Windows Provider Gateway.",
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -381,7 +381,7 @@ private fun ServingPeerCard(
         color = MaterialTheme.colorScheme.secondary,
       )
       Text(
-        text = "Session $sessionCode • Relay $endpoint",
+        text = "Session $sessionCode • $endpoint",
         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
@@ -395,9 +395,9 @@ private fun ServingPeerCard(
           modifier = Modifier.weight(1f),
         )
         TelemetryMetricCard(
-          title = "Device Data",
+          title = "Forwarded Data",
           value = formatBytes(totalBytes),
-          subtitle = "Foreground active",
+          subtitle = "TCP+DNS relay active",
           icon = Icons.Outlined.Lock,
           accentColor = MaterialTheme.colorScheme.primary,
           modifier = Modifier.weight(1f),

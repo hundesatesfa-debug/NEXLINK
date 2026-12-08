@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.NexlinkSettings
 import com.example.data.SettingsRepository
+import com.example.network.AndroidForwarderEngine
 import com.example.network.ConnectionHistoryItem
 import com.example.network.ConnectionPhase
 import com.example.network.IncomingRequest
@@ -16,6 +17,7 @@ import com.example.network.PublicIpVerifier
 import com.example.network.SignalingClient
 import com.example.network.SignalingEvent
 import com.example.network.SignalingLinkState
+import com.example.network.Socks5RelayBridge
 import com.example.network.StunClient
 import com.example.network.TunnelGrant
 import com.example.network.UplinkInfo
@@ -61,6 +63,8 @@ class NexlinkViewModel(application: Application) : AndroidViewModel(application)
   private val signalingClient = SignalingClient(viewModelScope)
   private val wireGuardManager = WireGuardManager(application)
   private val settingsRepository = SettingsRepository(application)
+  private val androidForwarder = AndroidForwarderEngine(viewModelScope) { uplinkMonitor.activeNetwork() }
+  private val socks5Bridge = Socks5RelayBridge(viewModelScope)
 
   private val _phase = MutableStateFlow<ConnectionPhase>(ConnectionPhase.Idle)
   private val _telemetry = MutableStateFlow(LiveTelemetry())
@@ -211,7 +215,11 @@ class NexlinkViewModel(application: Application) : AndroidViewModel(application)
             activePeerName = event.grant.providerName
             activeCode = event.grant.sessionCode
             _statusBanner.value = null
-            requestOrStartVpnTunnel(event.grant)
+            if (event.grant.forwardingMode == "userspace_proxy") {
+              launchUserspaceProxyReceiver(event.grant)
+            } else {
+              requestOrStartVpnTunnel(event.grant)
+            }
           }
 
           is SignalingEvent.AccessRejected -> {
@@ -222,14 +230,20 @@ class NexlinkViewModel(application: Application) : AndroidViewModel(application)
             val code = ( _phase.value as? ConnectionPhase.ProviderAdvertising )?.sessionCode ?: event.sessionCode
             activePeerName = event.receiverName
             sessionStartMillis = System.currentTimeMillis()
+            androidForwarder.start(
+              serverBaseUrl = uiState.value.settings.signalingServerUrl,
+              sessionCode = code,
+              sessionToken = event.sessionToken,
+              onError = { err -> _statusBanner.value = err },
+            )
             _phase.value =
               ConnectionPhase.ProviderServing(
                 sessionCode = code,
                 receiverName = event.receiverName,
                 receiverPlatform = event.receiverPlatform,
-                endpoint = event.relayEndpoint,
+                endpoint = "Proxy Relay (${event.forwardingMode})",
               )
-            startProviderForegroundService(code, "Authorized ${event.receiverName}")
+            startProviderForegroundService(code, "Forwarding TCP/DNS for ${event.receiverName}")
           }
 
           is SignalingEvent.PeerDisconnected -> {
@@ -245,7 +259,18 @@ class NexlinkViewModel(application: Application) : AndroidViewModel(application)
 
           is SignalingEvent.SocketClosed -> {
             _isLoadingProviders.value = false
-            if (_phase.value !is ConnectionPhase.Idle && _phase.value !is ConnectionPhase.ReceiverConnected) {
+            val currentPhase = _phase.value
+            if (currentPhase is ConnectionPhase.ReceiverConnected) {
+              // Network switched onto tun0; reconnect signaling quietly over the tunnel
+              launch {
+                delay(2_000)
+                if (_phase.value is ConnectionPhase.ReceiverConnected &&
+                  signalingClient.linkState.value == SignalingLinkState.DISCONNECTED
+                ) {
+                  signalingClient.connect(uiState.value.settings.signalingServerUrl)
+                }
+              }
+            } else if (currentPhase !is ConnectionPhase.Idle) {
               _phase.value = ConnectionPhase.Error(event.reason)
             }
           }
@@ -268,10 +293,16 @@ class NexlinkViewModel(application: Application) : AndroidViewModel(application)
           delay(1_000)
           val phaseNow = _phase.value
           val (rxNow, txNow) =
-            if (phaseNow is ConnectionPhase.ReceiverConnected) {
-              wireGuardManager.readTunnelTrafficBytes()
-            } else {
-              uplinkMonitor.readDeviceTrafficTotals()
+            when (val p = phaseNow) {
+              is ConnectionPhase.ReceiverConnected ->
+                if (p.forwardingMode == "userspace_proxy") {
+                  socks5Bridge.rxBytes.get() to socks5Bridge.txBytes.get()
+                } else {
+                  wireGuardManager.readTunnelTrafficBytes()
+                }
+              is ConnectionPhase.ProviderServing ->
+                androidForwarder.forwardedRxBytes.get() to androidForwarder.forwardedTxBytes.get()
+              else -> uplinkMonitor.readDeviceTrafficTotals()
             }
 
           val dlSpeed = (rxNow - prevRx).coerceAtLeast(0L)
@@ -286,10 +317,12 @@ class NexlinkViewModel(application: Application) : AndroidViewModel(application)
               0L
             }
 
+          val isDirectSessionCounter =
+            phaseNow is ConnectionPhase.ReceiverConnected || phaseNow is ConnectionPhase.ProviderServing
           val sessionRx =
-            if (phaseNow is ConnectionPhase.ReceiverConnected) rxNow else (rxNow - baselineTotalRx).coerceAtLeast(0L)
+            if (isDirectSessionCounter) rxNow else (rxNow - baselineTotalRx).coerceAtLeast(0L)
           val sessionTx =
-            if (phaseNow is ConnectionPhase.ReceiverConnected) txNow else (txNow - baselineTotalTx).coerceAtLeast(0L)
+            if (isDirectSessionCounter) txNow else (txNow - baselineTotalTx).coerceAtLeast(0L)
 
           _telemetry.value =
             LiveTelemetry(
@@ -319,7 +352,8 @@ class NexlinkViewModel(application: Application) : AndroidViewModel(application)
     viewModelScope.launch {
       _isCheckingIp.value = true
       _ipError.value = null
-      val res = PublicIpVerifier.fetchPublicIp(uiState.value.settings.signalingServerUrl)
+      val socksPort = (_phase.value as? ConnectionPhase.ReceiverConnected)?.localSocksPort
+      val res = PublicIpVerifier.fetchPublicIp(uiState.value.settings.signalingServerUrl, socksPort)
       res
         .onSuccess { ip ->
           _currentPublicIp.value = ip
@@ -369,7 +403,8 @@ class NexlinkViewModel(application: Application) : AndroidViewModel(application)
           locationLabel = state.settings.locationLabel,
           wgPubkey = pubKey,
           stunEndpoint = stun,
-          canForwardPackets = false, // Non-root Android cannot perform L3 kernel NAT masquerade
+          canForwardPackets = false, // Raw L3 kernel NAT requires root or Go NDK .so
+          forwardingMode = "userspace_proxy",
           bandwidthLimitMbps = state.settings.bandwidthLimitMbps,
         )
       }
@@ -472,12 +507,43 @@ class NexlinkViewModel(application: Application) : AndroidViewModel(application)
     }
   }
 
+  private fun launchUserspaceProxyReceiver(grant: TunnelGrant) {
+    _phase.value = ConnectionPhase.TunnelEstablishing(grant.providerName, "Userspace Proxy Relay")
+    socks5Bridge.start(
+      serverBaseUrl = uiState.value.settings.signalingServerUrl,
+      sessionCode = grant.sessionCode,
+      sessionToken = grant.sessionToken,
+      onReady = { localPort ->
+        sessionStartMillis = System.currentTimeMillis()
+        _phase.value =
+          ConnectionPhase.ReceiverConnected(
+            sessionCode = grant.sessionCode,
+            providerName = grant.providerName,
+            assignedTunnelIp = "127.0.0.1:$localPort",
+            endpoint = "SOCKS5 Relay",
+            usingRelay = true,
+            forwardingMode = "userspace_proxy",
+            localSocksPort = localPort,
+          )
+        viewModelScope.launch {
+          delay(800)
+          verifyPublicIp()
+        }
+      },
+      onError = { err ->
+        _phase.value = ConnectionPhase.Error("Userspace proxy relay failed: $err")
+      },
+    )
+  }
+
   fun disconnectAll(notifyServer: Boolean = true) {
     viewModelScope.launch {
       recordSessionEnd()
       if (notifyServer) {
         signalingClient.sendDisconnectSession()
       }
+      androidForwarder.stop()
+      socks5Bridge.stop()
       wireGuardManager.stopTunnel()
       stopProviderForegroundService()
       signalingClient.disconnect()
@@ -564,6 +630,8 @@ class NexlinkViewModel(application: Application) : AndroidViewModel(application)
   override fun onCleared() {
     super.onCleared()
     uplinkMonitor.stop()
+    androidForwarder.stop()
+    socks5Bridge.stop()
     signalingClient.disconnect()
     telemetryJob?.cancel()
   }

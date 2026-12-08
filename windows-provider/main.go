@@ -54,8 +54,10 @@ func base64KeyToHex(b64 string) (string, error) {
 }
 
 func main() {
+	mode := flag.String("mode", "provider", "Operating mode: 'provider' (share internet) or 'receiver' (connect to remote provider)")
+	sessionCode := flag.String("code", "", "6-character provider session code (required when -mode receiver)")
 	serverURL := flag.String("server", "ws://127.0.0.1:8000", "NEXLINK FastAPI signaling server base WS URL (ws:// or wss://)")
-	deviceName := flag.String("name", "", "Display name for this Windows provider")
+	deviceName := flag.String("name", "", "Display name for this Windows node")
 	location := flag.String("location", "Shashamane, ET", "Provider city/region label")
 	connType := flag.String("uplink", "Wi-Fi / Ethernet", "Active Windows internet connection type")
 	listenPort := flag.Int("wg-port", 51820, "Local WireGuard UDP port")
@@ -68,6 +70,14 @@ func main() {
 			host = "Windows-Gateway"
 		}
 		*deviceName = host
+	}
+
+	if strings.EqualFold(*mode, "receiver") {
+		if strings.TrimSpace(*sessionCode) == "" {
+			log.Fatalf("-code <SESSION_CODE> is required when running in -mode receiver")
+		}
+		RunReceiverMode(*serverURL, *sessionCode, *deviceName, *listenPort)
+		return
 	}
 
 	keys, err := generateWireGuardKeys()
@@ -133,6 +143,11 @@ func main() {
 		defer ticker.Stop()
 		for range ticker.C {
 			_ = wsConn.WriteJSON(map[string]string{"type": "heartbeat"})
+			rx := stats.RxBytes.Load()
+			tx := stats.TxBytes.Load()
+			if rx > 0 || tx > 0 {
+				log.Printf("[TRAFFIC] Forwarded Receiver->Internet=%d bytes, Internet->Receiver=%d bytes", rx, tx)
+			}
 		}
 	}()
 

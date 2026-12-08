@@ -28,6 +28,7 @@ data class ProviderListing(
   val connectionType: String,
   val locationLabel: String,
   val canForwardPackets: Boolean,
+  val forwardingMode: String = "wireguard_l3",
   val bandwidthLimitMbps: Int,
   val isBusy: Boolean,
 )
@@ -48,6 +49,7 @@ data class TunnelGrant(
   val sessionToken: String,
   val providerName: String,
   val providerPlatform: String,
+  val forwardingMode: String = "wireguard_l3",
   val providerWgPubkey: String,
   val providerDirectEndpoint: String? = null,
   val relayEndpoint: String,
@@ -89,6 +91,8 @@ sealed interface ConnectionPhase {
     val assignedTunnelIp: String,
     val endpoint: String,
     val usingRelay: Boolean,
+    val forwardingMode: String = "wireguard_l3",
+    val localSocksPort: Int? = null,
   ) : ConnectionPhase
   data class Error(val message: String) : ConnectionPhase
 }

@@ -1,5 +1,7 @@
 package com.example.network
 
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -13,18 +15,30 @@ private data class IpResponse(val ip: String)
 
 /**
  * Verifies the device's real public internet exit IP over HTTPS (api.ipify.org)
- * or the configured backend /api/ip endpoint to confirm tunnel exit routing.
+ * directly through the active WireGuard VPN or via the local SOCKS5 proxy bridge.
  */
 object PublicIpVerifier {
   private val json = Json { ignoreUnknownKeys = true }
-  private val client =
+  private val directClient =
     OkHttpClient.Builder()
       .connectTimeout(6, TimeUnit.SECONDS)
       .readTimeout(6, TimeUnit.SECONDS)
       .build()
 
-  suspend fun fetchPublicIp(backendHttpBaseUrl: String? = null): Result<String> =
+  suspend fun fetchPublicIp(
+    backendHttpBaseUrl: String? = null,
+    socksProxyPort: Int? = null,
+  ): Result<String> =
     withContext(Dispatchers.IO) {
+      val client =
+        if (socksProxyPort != null) {
+          directClient.newBuilder()
+            .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", socksProxyPort)))
+            .build()
+        } else {
+          directClient
+        }
+
       val urls = buildList {
         add("https://api.ipify.org?format=json")
         if (!backendHttpBaseUrl.isNullOrBlank()) {

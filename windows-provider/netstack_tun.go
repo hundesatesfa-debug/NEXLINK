@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 	"os"
@@ -26,6 +27,8 @@ type GatewayTun struct {
 	stack  *stack.Stack
 	events chan tun.Event
 	mtu    int
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 func CreateGatewayTun(localAddr netip.Addr, mtu int, stats *TrafficStats) (*GatewayTun, error) {
@@ -66,6 +69,7 @@ func CreateGatewayTun(localAddr netip.Addr, mtu int, stats *TrafficStats) (*Gate
 
 	InstallGatewayForwarders(s, stats)
 
+	ctx, cancel := context.WithCancel(context.Background())
 	ev := make(chan tun.Event, 4)
 	ev <- tun.EventUp
 	return &GatewayTun{
@@ -73,13 +77,15 @@ func CreateGatewayTun(localAddr netip.Addr, mtu int, stats *TrafficStats) (*Gate
 		stack:  s,
 		events: ev,
 		mtu:    mtu,
+		ctx:    ctx,
+		cancel: cancel,
 	}, nil
 }
 
 func (g *GatewayTun) File() *os.File { return nil }
 
 func (g *GatewayTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
-	pkt := g.ep.Read()
+	pkt := g.ep.ReadContext(g.ctx)
 	if pkt == nil {
 		return 0, os.ErrClosed
 	}
@@ -87,6 +93,9 @@ func (g *GatewayTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 
 	view := pkt.ToView()
 	defer view.Release()
+	if len(bufs) == 0 || len(bufs[0]) <= offset {
+		return 0, fmt.Errorf("buffer too small")
+	}
 	n, err := view.Read(bufs[0][offset:])
 	if err != nil && n == 0 {
 		return 0, err
@@ -118,6 +127,7 @@ func (g *GatewayTun) Events() <-chan tun.Event { return g.events }
 func (g *GatewayTun) BatchSize() int           { return 1 }
 
 func (g *GatewayTun) Close() error {
+	g.cancel()
 	g.ep.Close()
 	g.stack.Close()
 	close(g.events)

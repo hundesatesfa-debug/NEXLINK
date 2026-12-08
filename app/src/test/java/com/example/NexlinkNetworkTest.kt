@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.network.AndroidForwarderEngine
 import com.example.network.SignalingClient
 import com.example.network.SignalingEvent
 import com.example.network.StunClient
@@ -9,10 +10,12 @@ import com.wireguard.config.InetNetwork
 import com.wireguard.config.Interface
 import com.wireguard.config.Peer
 import com.wireguard.crypto.KeyPair
+import java.net.InetAddress
 import java.nio.ByteBuffer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -103,5 +106,62 @@ class NexlinkNetworkTest {
     assertNotNull(event)
     assertEquals("WinGateway", event?.grant?.providerName)
     assertEquals("198.51.100.2:41003", event?.grant?.relayEndpoint)
+    assertEquals("wireguard_l3", event?.grant?.forwardingMode)
+  }
+
+  @Test
+  fun `android forwarder blocks rfc1918 and loopback addresses while allowing public ips`() {
+    assertTrue(AndroidForwarderEngine.isBlockedTarget(InetAddress.getByName("127.0.0.1")))
+    assertTrue(AndroidForwarderEngine.isBlockedTarget(InetAddress.getByName("10.0.0.1")))
+    assertTrue(AndroidForwarderEngine.isBlockedTarget(InetAddress.getByName("192.168.1.1")))
+    assertTrue(AndroidForwarderEngine.isBlockedTarget(InetAddress.getByName("172.16.5.10")))
+    assertFalse(AndroidForwarderEngine.isBlockedTarget(InetAddress.getByName("1.1.1.1")))
+    assertFalse(AndroidForwarderEngine.isBlockedTarget(InetAddress.getByName("8.8.8.8")))
+  }
+
+  @Test
+  fun `signaling client parses userspace_proxy access_approved and tunnel_authorized`() {
+    val client = SignalingClient(CoroutineScope(Dispatchers.Unconfined))
+    val approvedJson =
+      """
+      {
+        "type": "access_approved",
+        "session_code": "AN99XY",
+        "session_token": "tok_secret_123",
+        "provider_name": "AndroidShashamane",
+        "provider_platform": "android",
+        "forwarding_mode": "userspace_proxy",
+        "provider_wg_pubkey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "relay_endpoint": "",
+        "assigned_tunnel_ip": "10.66.0.2/32",
+        "provider_tunnel_ip": "10.66.0.1",
+        "dns_servers": ["1.1.1.1"],
+        "mtu": 1280,
+        "expires_at": 1799999999.0
+      }
+      """.trimIndent()
+    val approved = client.parseMessage(approvedJson) as? SignalingEvent.AccessApproved
+    assertNotNull(approved)
+    assertEquals("userspace_proxy", approved?.grant?.forwardingMode)
+    assertEquals("tok_secret_123", approved?.grant?.sessionToken)
+
+    val authJson =
+      """
+      {
+        "type": "tunnel_authorized",
+        "session_code": "AN99XY",
+        "session_token": "tok_secret_123",
+        "forwarding_mode": "userspace_proxy",
+        "receiver_name": "WindowsLaptop",
+        "receiver_platform": "windows",
+        "receiver_wg_pubkey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+        "relay_endpoint": ""
+      }
+      """.trimIndent()
+    val authorized = client.parseMessage(authJson) as? SignalingEvent.TunnelAuthorized
+    assertNotNull(authorized)
+    assertEquals("userspace_proxy", authorized?.forwardingMode)
+    assertEquals("tok_secret_123", authorized?.sessionToken)
+    assertEquals("WindowsLaptop", authorized?.receiverName)
   }
 }

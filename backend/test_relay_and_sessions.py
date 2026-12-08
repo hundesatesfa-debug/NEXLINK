@@ -37,7 +37,6 @@ class TestSessionAndRelayCore(unittest.TestCase):
         self.assertIsNotNone(popped)
         mgr.activate_receiver(sess.session_code, popped)
 
-        # Busy provider should no longer accept new requests
         self.assertEqual(len(mgr.list_available_providers()), 0)
         self.assertIsNone(
             mgr.create_access_request(
@@ -50,7 +49,6 @@ class TestSessionAndRelayCore(unittest.TestCase):
             )
         )
 
-        # Provider disconnect removes entire session
         mgr.disconnect_client("win-1")
         self.assertIsNone(mgr.get_session(sess.session_code))
 
@@ -60,26 +58,27 @@ class TestSessionAndRelayCore(unittest.TestCase):
             pair = await mgr.allocate_pair("SH42KM")
             try:
                 loop = asyncio.get_running_loop()
-                prov_fut = loop.create_future()
-                recv_fut = loop.create_future()
+                prov_q: asyncio.Queue[bytes] = asyncio.Queue()
+                recv_q: asyncio.Queue[bytes] = asyncio.Queue()
 
                 class PeerProto(asyncio.DatagramProtocol):
-                    def __init__(self, fut):
-                        self.fut = fut
+                    def __init__(self, q: asyncio.Queue[bytes]):
+                        self.q = q
                     def datagram_received(self, data, addr):
-                        if not self.fut.done():
-                            self.fut.set_result(data)
+                        self.q.put_nowait(data)
 
-                p_tr, _ = await loop.create_datagram_endpoint(lambda: PeerProto(prov_fut), local_addr=("127.0.0.1", 0))
-                r_tr, _ = await loop.create_datagram_endpoint(lambda: PeerProto(recv_fut), local_addr=("127.0.0.1", 0))
+                p_tr, _ = await loop.create_datagram_endpoint(lambda: PeerProto(prov_q), local_addr=("127.0.0.1", 0))
+                r_tr, _ = await loop.create_datagram_endpoint(lambda: PeerProto(recv_q), local_addr=("127.0.0.1", 0))
 
-                p_tr.sendto(b"\x01", ("127.0.0.1", pair.provider_port))
+                # Receiver initiates WireGuard handshake
+                r_tr.sendto(b"wg-handshake-init", ("127.0.0.1", pair.receiver_port))
                 await asyncio.sleep(0.05)
-                r_tr.sendto(b"wg-encrypted-init", ("127.0.0.1", pair.receiver_port))
-                self.assertEqual(await asyncio.wait_for(prov_fut, timeout=2.0), b"wg-encrypted-init")
 
-                p_tr.sendto(b"wg-encrypted-reply", ("127.0.0.1", pair.provider_port))
-                self.assertEqual(await asyncio.wait_for(recv_fut, timeout=2.0), b"wg-encrypted-reply")
+                # Provider sends response/keepalive -> receives buffered init and sends reply
+                p_tr.sendto(b"wg-handshake-resp", ("127.0.0.1", pair.provider_port))
+
+                self.assertEqual(await asyncio.wait_for(prov_q.get(), timeout=2.0), b"wg-handshake-init")
+                self.assertEqual(await asyncio.wait_for(recv_q.get(), timeout=2.0), b"wg-handshake-resp")
 
                 p_tr.close()
                 r_tr.close()
@@ -87,6 +86,42 @@ class TestSessionAndRelayCore(unittest.TestCase):
                 mgr.release_pair("SH42KM")
 
         asyncio.run(run_test())
+
+    def test_userspace_proxy_registration_and_session_token(self) -> None:
+        mgr = SessionManager(default_ttl_seconds=600)
+        sess = mgr.register_provider(
+            provider_client_id="and-prov-1",
+            device_name="Android-Shashamane",
+            platform="android",
+            connection_type="Mobile Data",
+            location_label="Shashamane",
+            wg_pubkey="PUB_ANDROID",
+            stun_endpoint="196.188.2.2:51820",
+            can_forward_packets=False,
+            forwarding_mode="userspace_proxy",
+        )
+        self.assertEqual(sess.forwarding_mode, "userspace_proxy")
+        self.assertFalse(sess.can_forward_packets)
+        public_list = mgr.list_available_providers()
+        self.assertEqual(len(public_list), 1)
+        self.assertEqual(public_list[0]["forwarding_mode"], "userspace_proxy")
+
+        req = mgr.create_access_request(
+            session_code=sess.session_code,
+            receiver_client_id="win-recv-1",
+            receiver_name="Windows-Haramaya",
+            receiver_platform="windows",
+            receiver_wg_pubkey="PUB_WIN",
+            receiver_endpoint=None,
+        )
+        self.assertIsNotNone(req)
+        popped = mgr.pop_pending_request(sess.session_code, req.request_id)
+        self.assertIsNotNone(popped)
+        sess.session_token = "tok_test_value"
+        mgr.activate_receiver(sess.session_code, popped)
+        self.assertEqual(sess.session_token, "tok_test_value")
+        self.assertIsNotNone(sess.active_receiver)
+        self.assertEqual(sess.active_receiver.platform, "windows")
 
 
 if __name__ == "__main__":
