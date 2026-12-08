@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">NEXLINK</string>
+    <string name="brand_tagline">Encrypted Long-Distance Internet Sharing</string>
+    <string name="nav_dashboard">Dashboard</string>
+    <string name="nav_share">Share</string>
+    <string name="nav_connect">Find</string>
+    <string name="nav_settings">Network</string>
+    <string name="action_share_internet">Share Internet</string>
+    <string name="action_find_internet">Find Internet</string>
+    <string name="action_start_sharing">Start Sharing Session</string>
+    <string name="action_stop_sharing">Stop Sharing</string>
+    <string name="action_approve">Approve</string>
+    <string name="action_reject">Reject</string>
+    <string name="action_request_access">Request Access</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="action_verify_ip">Verify Exit IP</string>
+    <string name="status_idle">Ready</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_waiting_approval">Waiting for Provider Approval</string>
+    <string name="status_connecting">Establishing WireGuard Tunnel</string>
+    <string name="status_sharing">Sharing Gateway Active</string>
+    <string name="cd_nexlink_logo">NEXLINK emblem</string>
+    <string name="cd_hero_topology">Remote fiber-optic city-to-city link illustration</string>
+    <string name="cd_copy_code">Copy session code</string>
+    <string name="cd_refresh_network">Refresh uplink diagnostics</string>
+    <string name="error_no_server">Configure a signaling server URL to discover or register remote peers.</string>
+</resources>
