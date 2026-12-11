@@ -20,7 +20,7 @@ import kotlinx.coroutines.withContext
 
 /**
  * Manages genuine WireGuard Curve25519 key generation, GoBackend VpnService tunnel lifecycle,
- * and live WireGuard interface rx/tx byte counters.
+ * dual-stack IPv4/IPv6 config generation, and live handshake + rx/tx byte counters.
  */
 class WireGuardManager(private val context: Context) {
   private val backend: GoBackend by lazy { GoBackend(context.applicationContext) }
@@ -45,6 +45,12 @@ class WireGuardManager(private val context: Context) {
   }
 
   fun currentPublicKey(): String = sessionKeyPair.publicKey.toBase64()
+
+  /**
+   * Ephemeral RAM-only private key used strictly in-memory for native WireGuard configuration.
+   * Never log or serialize this value.
+   */
+  internal fun currentPrivateKeyBase64(): String = sessionKeyPair.privateKey.toBase64()
 
   fun prepareVpnIntent(): Intent? = VpnService.prepare(context)
 
@@ -73,11 +79,15 @@ class WireGuardManager(private val context: Context) {
       }
     }
 
-  fun readTunnelTrafficBytes(): Pair<Long, Long> {
+  fun readTunnelTelemetry(): Triple<Long, Long, Long> {
     return runCatching {
       val stats = backend.getStatistics(tunnel)
-      stats.totalRx() to stats.totalTx()
-    }.getOrDefault(0L to 0L)
+      val latestHandshake =
+        stats.peers().maxOfOrNull { key ->
+          stats.peer(key)?.latestHandshakeEpochMillis() ?: 0L
+        } ?: 0L
+      Triple(stats.totalRx(), stats.totalTx(), latestHandshake)
+    }.getOrDefault(Triple(0L, 0L, 0L))
   }
 
   internal fun buildReceiverConfig(grant: TunnelGrant, endpoint: String): Config {
@@ -87,17 +97,30 @@ class WireGuardManager(private val context: Context) {
         .addAddress(InetNetwork.parse(grant.assignedTunnelIp))
         .setMtu(grant.mtu.coerceIn(1280, 1420))
 
+    if (grant.supportsIpv6 && !grant.assignedTunnelIpv6.isNullOrBlank()) {
+      runCatching { InetNetwork.parse(grant.assignedTunnelIpv6) }
+        .getOrNull()
+        ?.let { ifaceBuilder.addAddress(it) }
+    }
+
     grant.dnsServers.forEach { dns ->
       runCatching { InetAddresses.parse(dns) }
         .getOrNull()
         ?.let { addr: InetAddress -> ifaceBuilder.addDnsServer(addr) }
     }
 
+    val allowedCsv =
+      grant.allowedIps
+        .ifEmpty {
+          if (grant.supportsIpv6) listOf("0.0.0.0/0", "::/0") else listOf("0.0.0.0/0")
+        }
+        .joinToString(", ")
+
     val peer =
       Peer.Builder()
         .parsePublicKey(grant.providerWgPubkey)
         .parseEndpoint(endpoint)
-        .parseAllowedIPs("0.0.0.0/0")
+        .parseAllowedIPs(allowedCsv)
         .setPersistentKeepalive(15)
         .build()
 

@@ -19,10 +19,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.DataUsage
+import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.PhoneAndroid
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Speed
-import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -52,6 +53,7 @@ import com.example.network.ConnectionPhase
 import com.example.network.ProviderListing
 import com.example.ui.NexlinkUiState
 import com.example.ui.components.PublicIpVerificationCard
+import com.example.ui.components.QrScannerSheet
 import com.example.ui.components.TelemetryMetricCard
 import com.example.ui.components.formatBytes
 import com.example.ui.components.formatDuration
@@ -62,13 +64,27 @@ import com.example.ui.theme.MonoFontFamily
 fun FindScreen(
   state: NexlinkUiState,
   onRequestAccess: (String) -> Unit,
+  onQrScanned: (String) -> Boolean,
   onRefreshProviders: () -> Unit,
   onDisconnect: () -> Unit,
+  onOpenActiveMonitor: () -> Unit,
   onVerifyIp: () -> Unit,
   onClearError: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   var sessionCodeInput by rememberSaveable { mutableStateOf("") }
+  var showQrScanner by rememberSaveable { mutableStateOf(false) }
+
+  if (showQrScanner) {
+    QrScannerSheet(
+      onDismiss = { showQrScanner = false },
+      onQrScanned = { rawText ->
+        if (onQrScanned(rawText)) {
+          showQrScanner = false
+        }
+      },
+    )
+  }
 
   LazyColumn(
     modifier = modifier.fillMaxSize(),
@@ -77,25 +93,22 @@ fun FindScreen(
   ) {
     item {
       Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(text = "Receive Internet", style = MaterialTheme.typography.headlineSmall)
         Text(
-          text = "Find Remote Internet",
-          style = MaterialTheme.typography.headlineSmall,
-        )
-        Text(
-          text = "Connect over WireGuard VPN to a remote Windows or gateway provider.",
+          text = "Join a remote Android or Windows provider via 6-character code, QR scan, or live directory.",
           style = MaterialTheme.typography.bodyMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
       }
     }
 
-    // Active Connection / Connecting / Error Status
     when (val p = state.phase) {
       is ConnectionPhase.ReceiverConnected -> {
         item {
           ConnectedTunnelCard(
             phase = p,
             state = state,
+            onOpenActiveMonitor = onOpenActiveMonitor,
             onDisconnect = onDisconnect,
           )
         }
@@ -132,7 +145,7 @@ fun FindScreen(
         item {
           ProgressBannerCard(
             title = "Contacting Signaling Server",
-            subtitle = "Sending Curve25519 public key and STUN endpoint to ${state.settings.signalingServerUrl}",
+            subtitle = "Validating session and exchanging Curve25519 keys...",
             onCancel = onDisconnect,
           )
         }
@@ -156,9 +169,7 @@ fun FindScreen(
                 color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.weight(1f),
               )
-              OutlinedButton(onClick = onClearError) {
-                Text("Dismiss")
-              }
+              OutlinedButton(onClick = onClearError) { Text("Dismiss") }
             }
           }
         }
@@ -166,7 +177,6 @@ fun FindScreen(
       else -> Unit
     }
 
-    // Manual Session Code Entry
     if (state.phase !is ConnectionPhase.ReceiverConnected) {
       item {
         Surface(
@@ -176,18 +186,32 @@ fun FindScreen(
           border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         ) {
           Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(
-              text = "Connect by Session Code",
-              style = MaterialTheme.typography.titleMedium,
-            )
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(text = "Join Provider Session", style = MaterialTheme.typography.titleMedium)
+              OutlinedButton(
+                onClick = { showQrScanner = true },
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("scan_qr_button"),
+                shape = RoundedCornerShape(12.dp),
+              ) {
+                Icon(imageVector = Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(stringResource(R.string.action_scan_qr))
+              }
+            }
+
             OutlinedTextField(
               value = sessionCodeInput,
               onValueChange = { sessionCodeInput = it.uppercase().take(8) },
-              label = { Text("6-Character Provider Code (e.g. SH42KM)") },
+              label = { Text("6-Character Sharing Code") },
               singleLine = true,
               textStyle = MaterialTheme.typography.titleLarge.copy(fontFamily = MonoFontFamily),
               modifier = Modifier.fillMaxWidth().testTag("session_code_input"),
             )
+
             Button(
               onClick = { onRequestAccess(sessionCodeInput) },
               enabled = sessionCodeInput.trim().length >= 4 && state.uplink.isConnected,
@@ -203,17 +227,13 @@ fun FindScreen(
         }
       }
 
-      // Discovered Providers Header
       item {
         Row(
           modifier = Modifier.fillMaxWidth(),
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-          Text(
-            text = "Available Remote Providers",
-            style = MaterialTheme.typography.titleLarge,
-          )
+          Text(text = "Available Online Providers", style = MaterialTheme.typography.titleLarge)
           IconButton(
             onClick = onRefreshProviders,
             enabled = !state.isLoadingProviders,
@@ -255,12 +275,9 @@ fun FindScreen(
               horizontalAlignment = Alignment.CenterHorizontally,
               verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+              Text(text = "No active providers discovered", style = MaterialTheme.typography.titleMedium)
               Text(
-                text = "No active providers discovered",
-                style = MaterialTheme.typography.titleMedium,
-              )
-              Text(
-                text = "Tap Refresh after starting the FastAPI signaling server and Windows Provider Gateway (e.g., in Shashamane), or enter a code directly above.",
+                text = "Tap Refresh once a remote Android or Windows provider starts sharing, or scan their QR code above.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
@@ -337,16 +354,16 @@ private fun ProviderListingCard(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
       ) {
+        val isL3 = provider.forwardingMode == "wireguard_l3" || provider.canForwardPackets
         Text(
           text =
-            if (provider.forwardingMode == "wireguard_l3" || provider.canForwardPackets)
-              "Full WireGuard L3 Gateway"
-            else "Userspace TCP+DNS Proxy (127.0.0.1:10808)",
+            when {
+              isL3 && provider.supportsIpv6 -> "WireGuard L3 • IPv4+IPv6"
+              isL3 -> "WireGuard L3 Gateway"
+              else -> "Userspace Relay"
+            },
           style = MaterialTheme.typography.labelMedium,
-          color =
-            if (provider.forwardingMode == "wireguard_l3" || provider.canForwardPackets)
-              MaterialTheme.colorScheme.secondary
-            else MaterialTheme.colorScheme.tertiary,
+          color = if (isL3) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
         )
         Button(
           onClick = onRequest,
@@ -354,7 +371,7 @@ private fun ProviderListingCard(
           modifier = Modifier.minimumInteractiveComponentSize(),
           shape = RoundedCornerShape(12.dp),
         ) {
-          Text(if (provider.isBusy) "Busy" else stringResource(R.string.action_request_access))
+          Text(if (provider.isBusy) "Busy" else "Connect")
         }
       }
     }
@@ -386,10 +403,7 @@ private fun ProgressBannerCard(
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
-      OutlinedButton(
-        onClick = onCancel,
-        modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize(),
-      ) {
+      OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize()) {
         Text("Cancel")
       }
     }
@@ -400,6 +414,7 @@ private fun ProgressBannerCard(
 private fun ConnectedTunnelCard(
   phase: ConnectionPhase.ReceiverConnected,
   state: NexlinkUiState,
+  onOpenActiveMonitor: () -> Unit,
   onDisconnect: () -> Unit,
 ) {
   Surface(
@@ -414,15 +429,8 @@ private fun ConnectedTunnelCard(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          Icon(
-            imageVector = Icons.Outlined.VerifiedUser,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.secondary,
-          )
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          Icon(imageVector = Icons.Outlined.VerifiedUser, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
           Text(
             text = "Connected to ${phase.providerName}",
             style = MaterialTheme.typography.titleLarge,
@@ -434,13 +442,8 @@ private fun ConnectedTunnelCard(
           color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f),
         ) {
           Text(
-            text =
-              when {
-                phase.forwardingMode == "userspace_proxy" -> "SOCKS5 RELAY"
-                phase.usingRelay -> "UDP RELAY"
-                else -> "DIRECT STUN"
-              },
-            style = MaterialTheme.typography.labelMedium,
+            text = "${phase.quality.label.uppercase()} • ${if (phase.usingRelay) "RELAY" else "DIRECT"}",
+            style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.secondary,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
           )
@@ -448,28 +451,10 @@ private fun ConnectedTunnelCard(
       }
 
       Text(
-        text = "Tunnel IP ${phase.assignedTunnelIp} -> ${phase.endpoint}",
+        text = "Tunnel ${phase.assignedTunnelIp} -> ${phase.endpoint}",
         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
-
-      if (phase.forwardingMode == "userspace_proxy") {
-        val socksPort = phase.localSocksPort ?: 10808
-        Surface(
-          modifier = Modifier.fillMaxWidth(),
-          shape = RoundedCornerShape(12.dp),
-          color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.12f),
-          border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.4f)),
-        ) {
-          Text(
-            text =
-              "Local SOCKS5 Proxy active on 127.0.0.1:$socksPort (TCP + remote DNS). Exit IP Check verifies via this proxy; external apps must target SOCKS5 until tun2socks/L3 is added.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(10.dp),
-          )
-        }
-      }
 
       Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         TelemetryMetricCard(
@@ -490,20 +475,28 @@ private fun ConnectedTunnelCard(
         )
       }
 
-      Button(
-        onClick = onDisconnect,
-        modifier =
-          Modifier.fillMaxWidth().height(50.dp).minimumInteractiveComponentSize().testTag("disconnect_tunnel_button"),
-        shape = RoundedCornerShape(14.dp),
-        colors =
-          ButtonDefaults.buttonColors(
-            containerColor = MaterialTheme.colorScheme.error,
-            contentColor = MaterialTheme.colorScheme.onError,
-          ),
-      ) {
-        Icon(imageVector = Icons.Outlined.Timer, contentDescription = null, modifier = Modifier.size(18.dp))
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(stringResource(R.string.action_disconnect))
+      Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        OutlinedButton(
+          onClick = onOpenActiveMonitor,
+          modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("find_open_monitor_button"),
+          shape = RoundedCornerShape(14.dp),
+        ) {
+          Icon(imageVector = Icons.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Live Monitor")
+        }
+        Button(
+          onClick = onDisconnect,
+          modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("disconnect_tunnel_button"),
+          shape = RoundedCornerShape(14.dp),
+          colors =
+            ButtonDefaults.buttonColors(
+              containerColor = MaterialTheme.colorScheme.error,
+              contentColor = MaterialTheme.colorScheme.onError,
+            ),
+        ) {
+          Text(stringResource(R.string.action_disconnect))
+        }
       }
     }
   }

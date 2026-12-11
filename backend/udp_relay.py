@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Deque, Dict, Optional, Tuple
@@ -23,6 +25,39 @@ class _RelayEndpointProtocol(asyncio.DatagramProtocol):
 
     def error_received(self, exc: Exception) -> None:
         logger.debug("UDP relay %s error: %s", self.side, exc)
+
+
+class _UdpProbeProtocol(asyncio.DatagramProtocol):
+    def __init__(self, probe: "UdpProbeSession") -> None:
+        self.probe = probe
+        self.transport: Optional[asyncio.DatagramTransport] = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport  # type: ignore[assignment]
+
+    def datagram_received(self, data: bytes, addr: Tuple[str, int]) -> None:
+        expected = f"NEXLINK_PROBE:{self.probe.nonce}".encode("utf-8")
+        if expected in data:
+            self.probe.verified = True
+            self.probe.observed_endpoint = f"{addr[0]}:{addr[1]}"
+            if self.transport:
+                reply = f"NEXLINK_PROBE_OK:{self.probe.nonce}".encode("utf-8")
+                self.transport.sendto(reply, addr)
+
+
+@dataclass
+class UdpProbeSession:
+    nonce: str
+    port: int
+    created_at: float = field(default_factory=time.time)
+    verified: bool = False
+    observed_endpoint: Optional[str] = None
+    transport: Optional[asyncio.DatagramTransport] = field(default=None, repr=False)
+
+    def close(self) -> None:
+        if self.transport is not None:
+            self.transport.close()
+            self.transport = None
 
 
 @dataclass
@@ -73,7 +108,8 @@ class RelayPair:
 class UdpRelayManager:
     """
     Allocates isolated UDP port pairs per session so unmodified WireGuard peers
-    behind symmetric NAT / CGNAT can exchange encrypted packets through the relay.
+    behind symmetric NAT / CGNAT can exchange encrypted packets through the relay,
+    plus short-lived UDP firewall probe ports for live diagnostics.
     """
 
     def __init__(self, bind_host: str = "0.0.0.0", port_start: int = 41000, port_end: int = 41200) -> None:
@@ -81,6 +117,7 @@ class UdpRelayManager:
         self.port_start = port_start
         self.port_end = port_end
         self._pairs: Dict[str, RelayPair] = {}
+        self._probes: Dict[str, UdpProbeSession] = {}
         self._used_ports: set[int] = set()
 
     async def allocate_pair(self, session_code: str) -> RelayPair:
@@ -115,6 +152,46 @@ class UdpRelayManager:
         )
         return pair
 
+    async def create_probe(self, ttl_seconds: float = 20.0) -> UdpProbeSession:
+        self._cleanup_expired_probes()
+        loop = asyncio.get_running_loop()
+        nonce = secrets.token_hex(8)
+        probe = UdpProbeSession(nonce=nonce, port=0)
+
+        for port in range(self.port_start, self.port_end + 1):
+            if port in self._used_ports:
+                continue
+            try:
+                proto = _UdpProbeProtocol(probe)
+                transport, _ = await loop.create_datagram_endpoint(
+                    lambda p=proto: p,
+                    local_addr=(self.bind_host, port),
+                )
+                probe.port = port
+                probe.transport = transport  # type: ignore[assignment]
+                self._used_ports.add(port)
+                self._probes[nonce] = probe
+                loop.call_later(ttl_seconds, self.release_probe, nonce)
+                return probe
+            except OSError:
+                continue
+        raise RuntimeError("No free UDP ports available for relay probe")
+
+    def get_probe(self, nonce: str) -> Optional[UdpProbeSession]:
+        return self._probes.get(nonce)
+
+    def release_probe(self, nonce: str) -> None:
+        probe = self._probes.pop(nonce, None)
+        if probe is not None:
+            probe.close()
+            self._used_ports.discard(probe.port)
+
+    def _cleanup_expired_probes(self) -> None:
+        now = time.time()
+        expired = [n for n, p in self._probes.items() if now - p.created_at > 25.0]
+        for n in expired:
+            self.release_probe(n)
+
     async def _bind_next_port(
         self,
         loop: asyncio.AbstractEventLoop,
@@ -143,7 +220,13 @@ class UdpRelayManager:
             pair.close()
             self._used_ports.discard(pair.provider_port)
             self._used_ports.discard(pair.receiver_port)
-            logger.info("Released UDP relay for session %s", session_code)
+            logger.info("Released UDP relay for %s", session_code)
+
+    def release_session_pairs(self, session_code: str) -> None:
+        prefix = f"{session_code}:"
+        keys = [k for k in self._pairs.keys() if k == session_code or k.startswith(prefix)]
+        for k in keys:
+            self.release_pair(k)
 
     def active_count(self) -> int:
         return len(self._pairs)

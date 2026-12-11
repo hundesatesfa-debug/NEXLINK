@@ -10,6 +10,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -20,17 +21,18 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Dashboard
-import androidx.compose.material.icons.filled.SettingsEthernet
+import androidx.compose.material.icons.filled.MonitorHeart
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Dashboard
-import androidx.compose.material.icons.outlined.SettingsEthernet
+import androidx.compose.material.icons.outlined.MonitorHeart
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.VpnKey
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -58,13 +60,20 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.data.ThemeMode
 import com.example.ui.NexlinkViewModel
+import com.example.ui.screens.ActiveConnectionScreen
 import com.example.ui.screens.DashboardScreen
+import com.example.ui.screens.DiagnosticsScreen
 import com.example.ui.screens.FindScreen
-import com.example.ui.screens.NetworkScreen
+import com.example.ui.screens.HistoryScreen
+import com.example.ui.screens.OnboardingScreen
+import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.ShareScreen
 import com.example.ui.theme.NexlinkTheme
 import kotlinx.serialization.Serializable
+
+@Serializable data object OnboardingRoute
 
 @Serializable data object DashboardRoute
 
@@ -72,7 +81,13 @@ import kotlinx.serialization.Serializable
 
 @Serializable data object FindRoute
 
-@Serializable data object NetworkRoute
+@Serializable data object ActiveConnectionRoute
+
+@Serializable data object HistoryRoute
+
+@Serializable data object DiagnosticsRoute
+
+@Serializable data object SettingsRoute
 
 private data class TopDestination(
   val route: Any,
@@ -87,8 +102,16 @@ class MainActivity : ComponentActivity() {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
     setContent {
-      NexlinkTheme {
-        NexlinkApp()
+      val viewModel: NexlinkViewModel = viewModel()
+      val state by viewModel.uiState.collectAsStateWithLifecycle()
+      val darkTheme =
+        when (state.settings.themeMode) {
+          ThemeMode.SYSTEM -> isSystemInDarkTheme()
+          ThemeMode.LIGHT -> false
+          ThemeMode.DARK -> true
+        }
+      NexlinkTheme(darkTheme = darkTheme) {
+        NexlinkApp(viewModel = viewModel)
       }
     }
   }
@@ -110,7 +133,6 @@ fun NexlinkApp(viewModel: NexlinkViewModel = viewModel()) {
       viewModel.startSharingSession()
     }
 
-  // Trigger Android VPN consent dialog whenever GoBackend needs system authorization
   LaunchedEffect(state.pendingVpnGrant) {
     if (state.pendingVpnGrant != null) {
       val intent = viewModel.prepareVpnIntent()
@@ -157,16 +179,37 @@ fun NexlinkApp(viewModel: NexlinkViewModel = viewModel()) {
         testTag = "nav_find",
       ),
       TopDestination(
-        route = NetworkRoute,
+        route = DiagnosticsRoute,
+        labelRes = R.string.nav_diagnostics,
+        selectedIcon = Icons.Filled.MonitorHeart,
+        unselectedIcon = Icons.Outlined.MonitorHeart,
+        testTag = "nav_diagnostics",
+      ),
+      TopDestination(
+        route = SettingsRoute,
         labelRes = R.string.nav_settings,
-        selectedIcon = Icons.Filled.SettingsEthernet,
-        unselectedIcon = Icons.Outlined.SettingsEthernet,
-        testTag = "nav_network",
+        selectedIcon = Icons.Filled.Settings,
+        unselectedIcon = Icons.Outlined.Settings,
+        testTag = "nav_settings",
       ),
     )
 
   val backStackEntry by navController.currentBackStackEntryAsState()
   val currentDest = backStackEntry?.destination
+  val showChrome = currentDest?.hasRoute(OnboardingRoute::class) != true
+
+  LaunchedEffect(state.settings.hasCompletedOnboarding) {
+    val onOnboarding = currentDest?.hasRoute(OnboardingRoute::class) == true
+    if (state.settings.hasCompletedOnboarding && onOnboarding) {
+      navController.navigate(DashboardRoute) {
+        popUpTo(OnboardingRoute) { inclusive = true }
+      }
+    } else if (!state.settings.hasCompletedOnboarding && currentDest != null && !onOnboarding) {
+      navController.navigate(OnboardingRoute) {
+        launchSingleTop = true
+      }
+    }
+  }
 
   val navigateTop: (Any) -> Unit = { target ->
     navController.navigate(target) {
@@ -183,7 +226,7 @@ fun NexlinkApp(viewModel: NexlinkViewModel = viewModel()) {
       modifier = Modifier.fillMaxSize(),
       contentWindowInsets = WindowInsets(0, 0, 0, 0),
       bottomBar = {
-        if (!useRail) {
+        if (showChrome && !useRail) {
           NavigationBar(windowInsets = WindowInsets.navigationBars) {
             destinations.forEach { dest ->
               val selected = currentDest?.hasRoute(dest.route::class) == true
@@ -210,7 +253,7 @@ fun NexlinkApp(viewModel: NexlinkViewModel = viewModel()) {
             .padding(innerPadding)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
       ) {
-        if (useRail) {
+        if (showChrome && useRail) {
           NavigationRail {
             destinations.forEach { dest ->
               val selected = currentDest?.hasRoute(dest.route::class) == true
@@ -236,18 +279,32 @@ fun NexlinkApp(viewModel: NexlinkViewModel = viewModel()) {
         ) {
           NavHost(
             navController = navController,
-            startDestination = DashboardRoute,
+            startDestination =
+              if (state.settings.hasCompletedOnboarding) DashboardRoute else OnboardingRoute,
             modifier = Modifier.widthIn(max = 720.dp).fillMaxSize(),
           ) {
+            composable<OnboardingRoute> {
+              OnboardingScreen(
+                state = state,
+                onTestBackend = { url -> viewModel.checkBackendHealth(url) },
+                onCompleteOnboarding = { updatedSettings ->
+                  viewModel.completeOnboarding(updatedSettings)
+                  navController.navigate(DashboardRoute) {
+                    popUpTo(OnboardingRoute) { inclusive = true }
+                  }
+                },
+              )
+            }
             composable<DashboardRoute> {
               DashboardScreen(
                 state = state,
                 onNavigateToShare = { navigateTop(ShareRoute) },
                 onNavigateToFind = { navigateTop(FindRoute) },
+                onNavigateToActiveConnection = { navController.navigate(ActiveConnectionRoute) },
+                onNavigateToHistory = { navController.navigate(HistoryRoute) },
+                onNavigateToDiagnostics = { navigateTop(DiagnosticsRoute) },
                 onRefreshUplink = viewModel::refreshUplink,
-                onVerifyIp = viewModel::verifyPublicIp,
                 onDisconnect = { viewModel.disconnectAll(true) },
-                onClearHistory = viewModel::clearHistory,
               )
             }
             composable<ShareRoute> {
@@ -258,24 +315,59 @@ fun NexlinkApp(viewModel: NexlinkViewModel = viewModel()) {
                 onApproveRequest = viewModel::approveIncomingRequest,
                 onRejectRequest = viewModel::rejectIncomingRequest,
                 onRefreshUplink = viewModel::refreshUplink,
+                onOpenActiveMonitor = { navController.navigate(ActiveConnectionRoute) },
                 onClearError = viewModel::clearError,
               )
             }
             composable<FindRoute> {
               FindScreen(
                 state = state,
-                onRequestAccess = viewModel::requestAccessToProvider,
+                onRequestAccess = { code -> viewModel.requestAccessToProvider(code) },
+                onQrScanned = viewModel::connectFromQrScan,
                 onRefreshProviders = viewModel::refreshProviders,
                 onDisconnect = { viewModel.disconnectAll(true) },
+                onOpenActiveMonitor = { navController.navigate(ActiveConnectionRoute) },
                 onVerifyIp = viewModel::verifyPublicIp,
                 onClearError = viewModel::clearError,
               )
             }
-            composable<NetworkRoute> {
-              NetworkScreen(
+            composable<ActiveConnectionRoute> {
+              ActiveConnectionScreen(
+                state = state,
+                onVerifyIp = viewModel::verifyPublicIp,
+                onDisconnect = { viewModel.disconnectAll(true) },
+                onNavigateBack = { navController.popBackStack() },
+                onNavigateToShare = { navigateTop(ShareRoute) },
+                onNavigateToReceive = { navigateTop(FindRoute) },
+              )
+            }
+            composable<HistoryRoute> {
+              HistoryScreen(
+                state = state,
+                onClearHistory = viewModel::clearHistory,
+                onNavigateBack = { navController.popBackStack() },
+              )
+            }
+            composable<DiagnosticsRoute> {
+              DiagnosticsScreen(
+                state = state,
+                onCheckBackendHealth = { viewModel.checkBackendHealth() },
+                onProbeRelay = viewModel::probeUdpRelay,
+                onProbeStun = viewModel::probeStunEndpoint,
+                onRunNativeSelfTest = viewModel::runNativeGatewaySelfTest,
+                onVerifyIp = viewModel::verifyPublicIp,
+                onClearLogs = viewModel::clearDiagnosticLogs,
+              )
+            }
+            composable<SettingsRoute> {
+              SettingsScreen(
                 state = state,
                 onSaveSettings = viewModel::saveSettings,
-                onProbeStun = viewModel::probeStunEndpoint,
+                onTestBackendHealth = { url -> viewModel.checkBackendHealth(url) },
+                onReopenOnboarding = {
+                  viewModel.reopenOnboarding()
+                  navController.navigate(OnboardingRoute) { launchSingleTop = true }
+                },
               )
             }
           }

@@ -176,11 +176,21 @@ class AndroidForwarderEngine(
     const val TYPE_DATA_TCP = 0x04
     const val TYPE_CLOSE_TCP = 0x05
 
-    internal fun isBlockedTarget(addr: InetAddress): Boolean =
-      addr.isAnyLocalAddress ||
+    internal fun isBlockedTarget(addr: InetAddress): Boolean {
+      if (addr.isAnyLocalAddress ||
         addr.isLoopbackAddress ||
         addr.isLinkLocalAddress ||
         addr.isSiteLocalAddress ||
         addr.isMulticastAddress
+      ) {
+        return true
+      }
+      val raw = addr.address
+      // Block IPv6 Unique Local Addresses (fc00::/7 -> fd00::/8) which Java's isSiteLocalAddress omits
+      if (raw.size == 16 && (raw[0].toInt() and 0xfe) == 0xfc) {
+        return true
+      }
+      return false
+    }
   }
 }

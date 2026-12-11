@@ -1,0 +1,11 @@
+services:
+  nexlink-backend:
+    build: .
+    container_name: nexlink-backend
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      - NEXLINK_PUBLIC_HOST=${NEXLINK_PUBLIC_HOST:-}
+      - NEXLINK_RELAY_PORT_START=41000
+      - NEXLINK_RELAY_PORT_END=41200
+      - NEXLINK_DISCONNECT_GRACE_SEC=20

@@ -19,7 +19,6 @@ func DiscoverStunEndpoint(stunServer string, localPort int) (string, error) {
 	localAddr := &net.UDPAddr{IP: net.IPv4zero, Port: localPort}
 	conn, err := net.ListenUDP("udp4", localAddr)
 	if err != nil {
-		// Fall back to ephemeral port if WireGuard already bound localPort
 		conn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 		if err != nil {
 			return "", err
@@ -48,6 +47,10 @@ func DiscoverStunEndpoint(stunServer string, localPort int) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return parseStunResponse(buf, n)
+}
+
+func parseStunResponse(buf []byte, n int) (string, error) {
 	if n < 20 {
 		return "", errors.New("short STUN response")
 	}

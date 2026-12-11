@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"sync"
 
 	"golang.zx2c4.com/wireguard/tun"
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -12,6 +13,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
@@ -20,39 +22,51 @@ import (
 
 const gatewayNICID = 1
 
-// GatewayTun implements wireguard-go's tun.Device backed by an accessible gVisor stack.Stack
-// so InstallGatewayForwarders can intercept and NAT receiver traffic out of Windows's uplink.
+// GatewayTun implements wireguard-go's tun.Device backed by a dual-stack IPv4+IPv6 gVisor stack.
+// InstallGatewayForwarders intercepts TCP, UDP, QUIC, and DNS packets and NATs them out Windows's active uplink.
 type GatewayTun struct {
-	ep     *channel.Endpoint
-	stack  *stack.Stack
-	events chan tun.Event
-	mtu    int
-	ctx    context.Context
-	cancel context.CancelFunc
+	ep        *channel.Endpoint
+	stack     *stack.Stack
+	events    chan tun.Event
+	mtu       int
+	ctx       context.Context
+	cancel    context.CancelFunc
+	closeOnce sync.Once
 }
 
-func CreateGatewayTun(localAddr netip.Addr, mtu int, stats *TrafficStats) (*GatewayTun, error) {
+func CreateGatewayTun(localIPv4 netip.Addr, localIPv6 netip.Addr, mtu int, stats *TrafficStats, testRewrite TargetRewriteFunc) (*GatewayTun, error) {
 	opts := stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4},
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6},
 		HandleLocal:        false,
 	}
 	s := stack.New(opts)
-	ep := channel.New(256, uint32(mtu), "")
+	ep := channel.New(512, uint32(mtu), "")
 
 	if err := s.CreateNIC(gatewayNICID, ep); err != nil {
 		return nil, fmt.Errorf("CreateNIC: %v", err)
 	}
 
-	protoAddr := tcpip.ProtocolAddress{
-		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddrFrom4(localAddr.As4()).WithPrefix(),
-	}
-	if err := s.AddProtocolAddress(gatewayNICID, protoAddr, stack.AddressProperties{}); err != nil {
-		return nil, fmt.Errorf("AddProtocolAddress: %v", err)
+	if localIPv4.IsValid() && localIPv4.Is4() {
+		addr4 := tcpip.ProtocolAddress{
+			Protocol:          ipv4.ProtocolNumber,
+			AddressWithPrefix: tcpip.AddrFrom4(localIPv4.As4()).WithPrefix(),
+		}
+		if err := s.AddProtocolAddress(gatewayNICID, addr4, stack.AddressProperties{}); err != nil {
+			return nil, fmt.Errorf("AddProtocolAddress(v4): %v", err)
+		}
 	}
 
-	// Enable spoofing & promiscuous mode so TCP/UDP forwarders accept packets addressed to any public internet IP!
+	if localIPv6.IsValid() && localIPv6.Is6() {
+		addr6 := tcpip.ProtocolAddress{
+			Protocol:          ipv6.ProtocolNumber,
+			AddressWithPrefix: tcpip.AddrFrom16(localIPv6.As16()).WithPrefix(),
+		}
+		if err := s.AddProtocolAddress(gatewayNICID, addr6, stack.AddressProperties{}); err != nil {
+			return nil, fmt.Errorf("AddProtocolAddress(v6): %v", err)
+		}
+	}
+
 	if err := s.SetPromiscuousMode(gatewayNICID, true); err != nil {
 		return nil, fmt.Errorf("SetPromiscuousMode: %v", err)
 	}
@@ -65,9 +79,13 @@ func CreateGatewayTun(localAddr netip.Addr, mtu int, stats *TrafficStats) (*Gate
 			Destination: header.IPv4EmptySubnet,
 			NIC:         gatewayNICID,
 		},
+		{
+			Destination: header.IPv6EmptySubnet,
+			NIC:         gatewayNICID,
+		},
 	})
 
-	InstallGatewayForwarders(s, stats)
+	InstallGatewayForwarders(s, localIPv4, localIPv6, stats, testRewrite)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	ev := make(chan tun.Event, 4)
@@ -111,10 +129,22 @@ func (g *GatewayTun) Write(bufs [][]byte, offset int) (int, error) {
 			continue
 		}
 		payload := b[offset:]
+		if len(payload) < 1 {
+			continue
+		}
+		var proto tcpip.NetworkProtocolNumber
+		switch payload[0] >> 4 {
+		case 4:
+			proto = ipv4.ProtocolNumber
+		case 6:
+			proto = ipv6.ProtocolNumber
+		default:
+			continue
+		}
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: buffer.MakeWithData(payload),
 		})
-		g.ep.InjectInbound(ipv4.ProtocolNumber, pkt)
+		g.ep.InjectInbound(proto, pkt)
 		pkt.DecRef()
 		written++
 	}
@@ -127,9 +157,11 @@ func (g *GatewayTun) Events() <-chan tun.Event { return g.events }
 func (g *GatewayTun) BatchSize() int           { return 1 }
 
 func (g *GatewayTun) Close() error {
-	g.cancel()
-	g.ep.Close()
-	g.stack.Close()
-	close(g.events)
+	g.closeOnce.Do(func() {
+		g.cancel()
+		g.ep.Close()
+		g.stack.Close()
+		close(g.events)
+	})
 	return nil
 }

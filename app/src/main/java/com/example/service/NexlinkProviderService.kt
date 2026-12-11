@@ -27,6 +27,7 @@ class NexlinkProviderService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     if (intent?.action == ACTION_STOP) {
+      sendBroadcast(Intent(ACTION_STOP_BROADCAST).setPackage(packageName))
       stopForeground(STOP_FOREGROUND_REMOVE)
       stopSelf()
       return START_NOT_STICKY
@@ -35,7 +36,7 @@ class NexlinkProviderService : Service() {
     val code = intent?.getStringExtra(EXTRA_SESSION_CODE) ?: "ACTIVE"
     val statusLine =
       intent?.getStringExtra(EXTRA_STATUS_TEXT)
-        ?: "Session $code active • Non-root signaling relay"
+        ?: "Session $code active • Encrypted WireGuard gateway"
 
     val notification = buildNotification(statusLine)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -104,6 +105,7 @@ class NexlinkProviderService : Service() {
     private const val NOTIFICATION_ID = 4102
     const val ACTION_START = "com.example.nexlink.START_SHARING"
     const val ACTION_STOP = "com.example.nexlink.STOP_SHARING"
+    const val ACTION_STOP_BROADCAST = "com.example.nexlink.BROADCAST_STOP"
     const val EXTRA_SESSION_CODE = "session_code"
     const val EXTRA_STATUS_TEXT = "status_text"
   }

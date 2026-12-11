@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,17 +19,23 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
-// TrafficStats tracks real forwarded bytes for telemetry.
+// TrafficStats tracks real forwarded bytes and active NAT flows for telemetry.
 type TrafficStats struct {
-	RxBytes atomic.Uint64
-	TxBytes atomic.Uint64
+	RxBytes     atomic.Uint64
+	TxBytes     atomic.Uint64
+	ActiveFlows atomic.Int64
 }
 
-// isBlockedLocalDestination enforces Section 5 security: never expose the provider's
-// local LAN, loopback, or link-local addresses to the remote receiver.
+type TargetRewriteFunc func(dstIP net.IP, dstPort uint16) (net.IP, uint16, bool)
+
+// isBlockedLocalDestination prevents remote receivers from probing the provider's LAN,
+// loopback, link-local, or multicast ranges, including IPv4-mapped IPv6 encodings.
 func isBlockedLocalDestination(ip net.IP) bool {
 	if ip == nil {
 		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
 	}
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 		return true
@@ -36,23 +43,51 @@ func isBlockedLocalDestination(ip net.IP) bool {
 	return false
 }
 
-// InstallGatewayForwarders hooks TCP and UDP forwarding onto the gVisor netstack
-// backing the WireGuard tunnel so traffic from 10.66.0.2 exits via Windows's real uplink.
-func InstallGatewayForwarders(s *stack.Stack, stats *TrafficStats) {
-	const maxInFlight = 1024
-	const rcvBufferSize = 256 * 1024
+func resolveUpstreamNetwork(ip net.IP, baseProto string) string {
+	if ip != nil && ip.To4() == nil {
+		return baseProto + "6"
+	}
+	return baseProto + "4"
+}
+
+// InstallGatewayForwarders hooks TCP, UDP (including QUIC/HTTP3 & DNS), and tunnel-IP DNS forwarding
+// onto the gVisor netstack so receiver traffic exits via Windows's real uplink.
+func InstallGatewayForwarders(
+	s *stack.Stack,
+	localIPv4 netip.Addr,
+	localIPv6 netip.Addr,
+	stats *TrafficStats,
+	testRewrite TargetRewriteFunc,
+) {
+	const maxInFlight = 2048
+	const rcvBufferSize = 512 * 1024
+
+	localV4Bytes := net.IP(localIPv4.AsSlice())
+	localV6Bytes := net.IP(localIPv6.AsSlice())
 
 	tcpFwd := tcp.NewForwarder(s, rcvBufferSize, maxInFlight, func(r *tcp.ForwarderRequest) {
 		id := r.ID()
 		dstIP := net.IP(id.LocalAddress.AsSlice())
-		if isBlockedLocalDestination(dstIP) {
-			log.Printf("[SECURITY] Blocked receiver TCP attempt to local/private IP %s:%d", dstIP, id.LocalPort)
+		dstPort := id.LocalPort
+
+		isLocalTunnelDns := dstPort == 53 && (dstIP.Equal(localV4Bytes) || dstIP.Equal(localV6Bytes))
+		if isLocalTunnelDns {
+			dstIP = net.ParseIP("1.1.1.1")
+		} else if isBlockedLocalDestination(dstIP) {
+			log.Printf("[SECURITY] Blocked receiver TCP attempt to local/private IP %s:%d", dstIP, dstPort)
 			r.Complete(true)
 			return
 		}
+		if testRewrite != nil {
+			if newIP, newPort, ok := testRewrite(dstIP, dstPort); ok {
+				dstIP = newIP
+				dstPort = newPort
+			}
+		}
 
-		target := net.JoinHostPort(dstIP.String(), fmt.Sprintf("%d", id.LocalPort))
-		upstream, err := net.DialTimeout("tcp4", target, 10*time.Second)
+		dialProto := resolveUpstreamNetwork(dstIP, "tcp")
+		target := net.JoinHostPort(dstIP.String(), fmt.Sprintf("%d", dstPort))
+		upstream, err := net.DialTimeout(dialProto, target, 10*time.Second)
 		if err != nil {
 			r.Complete(true)
 			return
@@ -72,33 +107,46 @@ func InstallGatewayForwarders(s *stack.Stack, stats *TrafficStats) {
 	})
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
-	udpFwd := udp.NewForwarder(s, func(r *udp.ForwarderRequest) bool {
+	udpFwd := udp.NewForwarder(s, func(r *udp.ForwarderRequest) {
 		id := r.ID()
 		dstIP := net.IP(id.LocalAddress.AsSlice())
-		if isBlockedLocalDestination(dstIP) {
-			return false
+		dstPort := id.LocalPort
+
+		isLocalTunnelDns := dstPort == 53 && (dstIP.Equal(localV4Bytes) || dstIP.Equal(localV6Bytes))
+		if isLocalTunnelDns {
+			dstIP = net.ParseIP("1.1.1.1")
+		} else if isBlockedLocalDestination(dstIP) {
+			return
+		}
+		if testRewrite != nil {
+			if newIP, newPort, ok := testRewrite(dstIP, dstPort); ok {
+				dstIP = newIP
+				dstPort = newPort
+			}
 		}
 
 		var wq waiter.Queue
 		ep, udperr := r.CreateEndpoint(&wq)
 		if udperr != nil {
-			return false
+			return
 		}
 		tunnelConn := gonet.NewUDPConn(&wq, ep)
-		target := net.JoinHostPort(dstIP.String(), fmt.Sprintf("%d", id.LocalPort))
-		upstream, err := net.DialTimeout("udp4", target, 5*time.Second)
+		dialProto := resolveUpstreamNetwork(dstIP, "udp")
+		target := net.JoinHostPort(dstIP.String(), fmt.Sprintf("%d", dstPort))
+		upstream, err := net.DialTimeout(dialProto, target, 5*time.Second)
 		if err != nil {
 			_ = tunnelConn.Close()
-			return true
+			return
 		}
 
 		go relayDatagrams(tunnelConn, upstream, stats)
-		return true
 	})
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
 }
 
 func relayBidirectional(tunnelConn net.Conn, upstream net.Conn, stats *TrafficStats) {
+	stats.ActiveFlows.Add(1)
+	defer stats.ActiveFlows.Add(-1)
 	defer tunnelConn.Close()
 	defer upstream.Close()
 
@@ -131,6 +179,8 @@ func relayBidirectional(tunnelConn net.Conn, upstream net.Conn, stats *TrafficSt
 }
 
 func relayDatagrams(tunnelConn *gonet.UDPConn, upstream net.Conn, stats *TrafficStats) {
+	stats.ActiveFlows.Add(1)
+	defer stats.ActiveFlows.Add(-1)
 	defer tunnelConn.Close()
 	defer upstream.Close()
 
@@ -138,12 +188,12 @@ func relayDatagrams(tunnelConn *gonet.UDPConn, upstream net.Conn, stats *Traffic
 	var once sync.Once
 	closeDone := func() { once.Do(func() { close(done) }) }
 
-	// Tunnel -> Internet
+	// Tunnel -> Internet (DNS, QUIC/HTTP3, VoIP, Gaming UDP)
 	go func() {
 		defer closeDone()
-		buf := make([]byte, 4096)
+		buf := make([]byte, 65535)
 		for {
-			_ = tunnelConn.SetReadDeadline(time.Now().Add(45 * time.Second))
+			_ = tunnelConn.SetReadDeadline(time.Now().Add(60 * time.Second))
 			n, err := tunnelConn.Read(buf)
 			if err != nil || n == 0 {
 				return
@@ -158,9 +208,9 @@ func relayDatagrams(tunnelConn *gonet.UDPConn, upstream net.Conn, stats *Traffic
 	// Internet -> Tunnel
 	go func() {
 		defer closeDone()
-		buf := make([]byte, 4096)
+		buf := make([]byte, 65535)
 		for {
-			_ = upstream.SetReadDeadline(time.Now().Add(45 * time.Second))
+			_ = upstream.SetReadDeadline(time.Now().Add(60 * time.Second))
 			n, err := upstream.Read(buf)
 			if err != nil || n == 0 {
 				return
@@ -175,6 +225,5 @@ func relayDatagrams(tunnelConn *gonet.UDPConn, upstream net.Conn, stats *Traffic
 	<-done
 }
 
-// Keep unused imports referenced if gvisor versions differ
-var _ = tcpip.ErrTimeout
+var _ = (*tcpip.ErrTimeout)(nil)
 var _ = header.IPv4ProtocolNumber

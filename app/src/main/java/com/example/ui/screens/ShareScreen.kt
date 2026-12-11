@@ -18,9 +18,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -45,11 +48,14 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.network.ConnectionPhase
 import com.example.network.IncomingRequest
+import com.example.network.QrPayloadHelper
 import com.example.ui.NexlinkUiState
+import com.example.ui.components.QrCodeShareCard
 import com.example.ui.components.TelemetryMetricCard
 import com.example.ui.components.UplinkSummaryCard
 import com.example.ui.components.formatBytes
 import com.example.ui.components.formatDuration
+import com.example.ui.components.formatRate
 import com.example.ui.theme.MonoFontFamily
 
 @Composable
@@ -60,6 +66,7 @@ fun ShareScreen(
   onApproveRequest: (IncomingRequest) -> Unit,
   onRejectRequest: (IncomingRequest) -> Unit,
   onRefreshUplink: () -> Unit,
+  onOpenActiveMonitor: () -> Unit,
   onClearError: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -72,12 +79,9 @@ fun ShareScreen(
   ) {
     item {
       Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(text = "Share Internet (Provider)", style = MaterialTheme.typography.headlineSmall)
         Text(
-          text = "Provider Gateway",
-          style = MaterialTheme.typography.headlineSmall,
-        )
-        Text(
-          text = "Share your active uplink via temporary WireGuard credentials and explicit peer approval.",
+          text = "Share your phone's Wi-Fi or mobile data globally via an encrypted WireGuard gateway.",
           style = MaterialTheme.typography.bodyMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -88,13 +92,15 @@ fun ShareScreen(
       UplinkSummaryCard(uplink = state.uplink, onRefresh = onRefreshUplink)
     }
 
-    // Honest non-root Android provider technical notice
+    // Native Gateway Engine Capability Notice
     item {
+      val l3Ready = state.nativeGatewayAvailable
+      val accent = if (l3Ready) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary
       Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.12f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+        color = accent.copy(alpha = 0.11f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
       ) {
         Row(
           modifier = Modifier.padding(14.dp),
@@ -102,20 +108,25 @@ fun ShareScreen(
           verticalAlignment = Alignment.Top,
         ) {
           Icon(
-            imageVector = Icons.Outlined.Info,
+            imageVector = if (l3Ready) Icons.Outlined.CheckCircle else Icons.Outlined.Info,
             contentDescription = null,
-            tint = MaterialTheme.colorScheme.tertiary,
+            tint = accent,
             modifier = Modifier.padding(top = 2.dp),
           )
           Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-              text = "Android Provider Engine (Userspace TCP + DNS)",
+              text =
+                if (l3Ready) "Native WireGuard L3 Gateway Ready"
+                else "Userspace Fallback Active",
               style = MaterialTheme.typography.titleMedium,
-              color = MaterialTheme.colorScheme.onSurface,
             )
             Text(
               text =
-                "Non-rooted Android forwards receiver TCP streams and DNS lookups over your active Wi-Fi or Cellular uplink via AndroidForwarderEngine (RFC1918 LAN targets blocked). Receivers use SOCKS5 127.0.0.1:10808. Full-device WireGuard L3 forwarding (UDP/QUIC/ICMP) requires compiling android-wg-gateway with Go + NDK or using the Windows Provider Gateway.",
+                if (l3Ready) {
+                  "Non-rooted full-device L3 NAT forwarding (TCP, UDP, QUIC/HTTP3, DNS, dual-stack IPv4/IPv6) with RFC1918 LAN isolation."
+                } else {
+                  "Native library unavailable (${state.nativeGatewayAvailable}); forwarding uses TCP+DNS userspace relay."
+                },
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -143,36 +154,59 @@ fun ShareScreen(
               color = MaterialTheme.colorScheme.error,
               modifier = Modifier.weight(1f),
             )
-            OutlinedButton(onClick = onClearError) {
-              Text("Dismiss")
-            }
+            OutlinedButton(onClick = onClearError) { Text("Dismiss") }
           }
         }
       }
     }
 
-    item {
-      when (val p = state.phase) {
-        is ConnectionPhase.ProviderAdvertising -> {
+    when (val p = state.phase) {
+      is ConnectionPhase.ProviderAdvertising -> {
+        item {
           ActiveShareCard(
             sessionCode = p.sessionCode,
+            forwardingMode = p.forwardingMode,
+            supportsIpv6 = p.supportsIpv6,
             stunEndpoint = state.stunEndpoint,
             onCopyCode = { clipboard.setText(AnnotatedString(p.sessionCode)) },
             onStopSharing = onStopSharing,
           )
         }
-        is ConnectionPhase.ProviderServing -> {
+        item {
+          QrCodeShareCard(
+            sessionCode = p.sessionCode,
+            serverUrl = state.settings.signalingServerUrl,
+            onCopyCode = { clipboard.setText(AnnotatedString(p.sessionCode)) },
+            onCopyJoinLink = {
+              val uri = QrPayloadHelper.encodeJoinUri(p.sessionCode, state.settings.signalingServerUrl)
+              clipboard.setText(AnnotatedString(uri))
+            },
+          )
+        }
+      }
+
+      is ConnectionPhase.ProviderServing -> {
+        item {
           ServingPeerCard(
             sessionCode = p.sessionCode,
             receiverName = p.receiverName,
             receiverPlatform = p.receiverPlatform,
             endpoint = p.endpoint,
+            forwardingMode = p.forwardingMode,
+            supportsIpv6 = p.supportsIpv6,
+            downloadRate = state.telemetry.downloadBytesPerSec,
+            uploadRate = state.telemetry.uploadBytesPerSec,
             durationSeconds = state.telemetry.durationSeconds,
             totalBytes = state.telemetry.sessionRxBytes + state.telemetry.sessionTxBytes,
+            activeFlows = state.telemetry.activeFlows,
+            onOpenActiveMonitor = onOpenActiveMonitor,
             onStopSharing = onStopSharing,
           )
         }
-        ConnectionPhase.SignalingConnecting -> {
+      }
+
+      ConnectionPhase.SignalingConnecting -> {
+        item {
           Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
@@ -189,7 +223,10 @@ fun ShareScreen(
             }
           }
         }
-        else -> {
+      }
+
+      else -> {
+        item {
           Button(
             onClick = onStartSharing,
             enabled = state.uplink.isConnected,
@@ -210,9 +247,14 @@ fun ShareScreen(
       }
     }
 
-    val incoming = state.pendingIncomingRequest
-    if (incoming != null) {
-      item {
+    val pendingList =
+      if (state.pendingIncomingRequests.isNotEmpty()) {
+        state.pendingIncomingRequests
+      } else {
+        listOfNotNull(state.pendingIncomingRequest)
+      }
+    pendingList.forEach { incoming ->
+      item(key = "req_${incoming.requestId}") {
         IncomingRequestCard(
           request = incoming,
           onApprove = { onApproveRequest(incoming) },
@@ -226,6 +268,8 @@ fun ShareScreen(
 @Composable
 private fun ActiveShareCard(
   sessionCode: String,
+  forwardingMode: String,
+  supportsIpv6: Boolean,
   stunEndpoint: String?,
   onCopyCode: () -> Unit,
   onStopSharing: () -> Unit,
@@ -243,15 +287,14 @@ private fun ActiveShareCard(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Text(
-          text = "TEMPORARY SESSION CODE",
+          text = "TEMPORARY SHARING CODE",
           style = MaterialTheme.typography.labelMedium,
           color = MaterialTheme.colorScheme.secondary,
         )
-        Icon(
-          imageVector = Icons.Outlined.Lock,
-          contentDescription = null,
-          tint = MaterialTheme.colorScheme.secondary,
-          modifier = Modifier.size(18.dp),
+        Text(
+          text = if (forwardingMode == "wireguard_l3") "L3 WireGuard${if (supportsIpv6) "+IPv6" else ""}" else "TCP+DNS",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.primary,
         )
       }
 
@@ -283,7 +326,7 @@ private fun ActiveShareCard(
       }
 
       Text(
-        text = "STUN Endpoint: ${stunEndpoint ?: "Relay Fallback Only"}",
+        text = "STUN Endpoint: ${stunEndpoint ?: "Relay Fallback Ready"}",
         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
@@ -326,10 +369,7 @@ private fun IncomingRequestCard(
         style = MaterialTheme.typography.labelMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-      ) {
+      Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         OutlinedButton(
           onClick = onReject,
           modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("reject_request_button"),
@@ -364,8 +404,14 @@ private fun ServingPeerCard(
   receiverName: String,
   receiverPlatform: String,
   endpoint: String,
+  forwardingMode: String,
+  supportsIpv6: Boolean,
+  downloadRate: Long,
+  uploadRate: Long,
   durationSeconds: Long,
   totalBytes: Long,
+  activeFlows: Long,
+  onOpenActiveMonitor: () -> Unit,
   onStopSharing: () -> Unit,
 ) {
   Surface(
@@ -376,43 +422,57 @@ private fun ServingPeerCard(
   ) {
     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
       Text(
-        text = "Authorized Peer: $receiverName ($receiverPlatform)",
+        text = "Connected Receiver: $receiverName ($receiverPlatform)",
         style = MaterialTheme.typography.titleLarge,
         color = MaterialTheme.colorScheme.secondary,
       )
       Text(
-        text = "Session $sessionCode • $endpoint",
+        text = "Code $sessionCode • $endpoint • ${if (forwardingMode == "wireguard_l3") "WireGuard L3" else "Relay"}${if (supportsIpv6) " + IPv6" else ""}",
         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
       Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         TelemetryMetricCard(
-          title = "Duration",
-          value = formatDuration(durationSeconds),
-          subtitle = "Active",
-          icon = Icons.Outlined.Timer,
-          accentColor = MaterialTheme.colorScheme.secondary,
+          title = "Throughput",
+          value = formatRate(downloadRate),
+          subtitle = "Up ${formatRate(uploadRate)}",
+          icon = Icons.Outlined.Speed,
+          accentColor = MaterialTheme.colorScheme.primary,
           modifier = Modifier.weight(1f),
         )
         TelemetryMetricCard(
           title = "Forwarded Data",
           value = formatBytes(totalBytes),
-          subtitle = "TCP+DNS relay active",
+          subtitle = "${formatDuration(durationSeconds)} • $activeFlows flows",
           icon = Icons.Outlined.Lock,
-          accentColor = MaterialTheme.colorScheme.primary,
+          accentColor = MaterialTheme.colorScheme.secondary,
           modifier = Modifier.weight(1f),
         )
       }
-      Button(
-        onClick = onStopSharing,
-        modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().testTag("stop_sharing_button"),
-        colors =
-          ButtonDefaults.buttonColors(
-            containerColor = MaterialTheme.colorScheme.error,
-            contentColor = MaterialTheme.colorScheme.onError,
-          ),
-      ) {
-        Text(stringResource(R.string.action_disconnect))
+      Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        OutlinedButton(
+          onClick = onOpenActiveMonitor,
+          modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("share_open_monitor_button"),
+          shape = RoundedCornerShape(14.dp),
+        ) {
+          Icon(imageVector = Icons.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Live Monitor")
+        }
+        Button(
+          onClick = onStopSharing,
+          modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("stop_sharing_button"),
+          shape = RoundedCornerShape(14.dp),
+          colors =
+            ButtonDefaults.buttonColors(
+              containerColor = MaterialTheme.colorScheme.error,
+              contentColor = MaterialTheme.colorScheme.onError,
+            ),
+        ) {
+          Icon(imageVector = Icons.Outlined.Timer, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(stringResource(R.string.action_stop_sharing))
+        }
       }
     }
   }

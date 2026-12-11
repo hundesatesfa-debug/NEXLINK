@@ -10,14 +10,25 @@ enum class UplinkType(val label: String) {
   NONE("Offline"),
 }
 
+enum class ConnectionQuality(val label: String) {
+  EXCELLENT("Excellent"),
+  GOOD("Good"),
+  FAIR("Fair"),
+  RECONNECTING("Reconnecting"),
+  OFFLINE("Offline"),
+}
+
 @Serializable
 data class UplinkInfo(
   val isConnected: Boolean = false,
+  val isValidatedInternet: Boolean = false,
   val transportType: UplinkType = UplinkType.NONE,
   val interfaceName: String = "—",
   val downstreamKbps: Int = 0,
   val upstreamKbps: Int = 0,
   val isMetered: Boolean = false,
+  val hasGlobalIpv6: Boolean = false,
+  val networkHandle: Long = 0L,
 )
 
 @Serializable
@@ -29,6 +40,7 @@ data class ProviderListing(
   val locationLabel: String,
   val canForwardPackets: Boolean,
   val forwardingMode: String = "wireguard_l3",
+  val supportsIpv6: Boolean = false,
   val bandwidthLimitMbps: Int,
   val isBusy: Boolean,
 )
@@ -50,11 +62,15 @@ data class TunnelGrant(
   val providerName: String,
   val providerPlatform: String,
   val forwardingMode: String = "wireguard_l3",
+  val supportsIpv6: Boolean = false,
   val providerWgPubkey: String,
   val providerDirectEndpoint: String? = null,
   val relayEndpoint: String,
   val assignedTunnelIp: String,
+  val assignedTunnelIpv6: String? = null,
   val providerTunnelIp: String,
+  val providerTunnelIpv6: String? = null,
+  val allowedIps: List<String> = listOf("0.0.0.0/0"),
   val dnsServers: List<String>,
   val mtu: Int,
   val expiresAtEpochSec: Double,
@@ -76,12 +92,20 @@ data class ConnectionHistoryItem(
 sealed interface ConnectionPhase {
   data object Idle : ConnectionPhase
   data object SignalingConnecting : ConnectionPhase
-  data class ProviderAdvertising(val sessionCode: String, val expiresAtEpochSec: Double) : ConnectionPhase
+  data class ProviderAdvertising(
+    val sessionCode: String,
+    val expiresAtEpochSec: Double,
+    val forwardingMode: String = "wireguard_l3",
+    val supportsIpv6: Boolean = false,
+  ) : ConnectionPhase
   data class ProviderServing(
     val sessionCode: String,
     val receiverName: String,
     val receiverPlatform: String,
     val endpoint: String,
+    val forwardingMode: String = "wireguard_l3",
+    val supportsIpv6: Boolean = false,
+    val activeReceiverCount: Int = 1,
   ) : ConnectionPhase
   data class ReceiverWaitingApproval(val sessionCode: String, val providerName: String) : ConnectionPhase
   data class TunnelEstablishing(val providerName: String, val endpoint: String) : ConnectionPhase
@@ -92,9 +116,12 @@ sealed interface ConnectionPhase {
     val endpoint: String,
     val usingRelay: Boolean,
     val forwardingMode: String = "wireguard_l3",
+    val supportsIpv6: Boolean = false,
     val localSocksPort: Int? = null,
+    val quality: ConnectionQuality = ConnectionQuality.GOOD,
+    val isReconnecting: Boolean = false,
   ) : ConnectionPhase
-  data class Error(val message: String) : ConnectionPhase
+  data class Error(val message: String, val diagnosticCode: DiagnosticCode? = null) : ConnectionPhase
 }
 
 data class LiveTelemetry(
@@ -103,4 +130,6 @@ data class LiveTelemetry(
   val sessionRxBytes: Long = 0L,
   val sessionTxBytes: Long = 0L,
   val durationSeconds: Long = 0L,
+  val activeFlows: Long = 0L,
+  val lastHandshakeEpochMillis: Long = 0L,
 )

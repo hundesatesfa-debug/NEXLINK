@@ -33,23 +33,48 @@ import okhttp3.WebSocketListener
 
 sealed interface SignalingEvent {
   data class Welcome(val clientId: String, val observedIp: String) : SignalingEvent
-  data class ProviderRegistered(val sessionCode: String, val expiresAtEpochSec: Double) : SignalingEvent
+  data class ProviderRegistered(
+    val sessionCode: String,
+    val forwardingMode: String,
+    val supportsIpv6: Boolean,
+    val expiresAtEpochSec: Double,
+    val reconnectSecret: String = "",
+  ) : SignalingEvent
   data class ProvidersUpdated(val providers: List<ProviderListing>) : SignalingEvent
-  data class RequestPending(val sessionCode: String, val requestId: String, val providerName: String) : SignalingEvent
+  data class RequestPending(
+    val sessionCode: String,
+    val requestId: String,
+    val providerName: String,
+    val reconnectSecret: String = "",
+  ) : SignalingEvent
+  data class SessionResumed(
+    val sessionCode: String,
+    val role: String,
+    val reconnectSecret: String,
+  ) : SignalingEvent
   data class IncomingAccessRequest(val request: IncomingRequest) : SignalingEvent
-  data class AccessApproved(val grant: TunnelGrant) : SignalingEvent
-  data class AccessRejected(val reason: String) : SignalingEvent
+  data class AccessApproved(val grant: TunnelGrant, val reconnectSecret: String = "") : SignalingEvent
+  data class AccessRejected(val reason: String, val errorCode: String? = null) : SignalingEvent
   data class TunnelAuthorized(
     val sessionCode: String,
     val sessionToken: String,
     val forwardingMode: String,
+    val supportsIpv6: Boolean,
     val receiverName: String,
     val receiverPlatform: String,
     val receiverWgPubkey: String,
+    val receiverDirectEndpoint: String?,
+    val receiverTunnelIp: String,
+    val receiverTunnelIpv6: String?,
     val relayEndpoint: String,
+    val activeReceiverCount: Int = 1,
   ) : SignalingEvent
-  data class PeerDisconnected(val reason: String) : SignalingEvent
-  data class ServerError(val message: String) : SignalingEvent
+  data class PeerDisconnected(
+    val reason: String,
+    val receiverWgPubkey: String? = null,
+    val remainingPeers: Int? = null,
+  ) : SignalingEvent
+  data class ServerError(val message: String, val errorCode: String? = null) : SignalingEvent
   data class SocketClosed(val reason: String) : SignalingEvent
 }
 
@@ -71,6 +96,7 @@ class SignalingClient(private val scope: CoroutineScope) {
       .build()
 
   private var webSocket: WebSocket? = null
+  private var activeServerWsUrl: String? = null
   private var heartbeatJob: Job? = null
 
   private val _linkState = MutableStateFlow(SignalingLinkState.DISCONNECTED)
@@ -79,6 +105,13 @@ class SignalingClient(private val scope: CoroutineScope) {
   private val _events = MutableSharedFlow<SignalingEvent>(extraBufferCapacity = 32)
   val events: SharedFlow<SignalingEvent> = _events.asSharedFlow()
 
+  fun isConnectedTo(serverBaseUrl: String): Boolean {
+    val targetWs = toWebSocketUrl(serverBaseUrl) ?: return false
+    return _linkState.value == SignalingLinkState.CONNECTED &&
+      webSocket != null &&
+      activeServerWsUrl == targetWs
+  }
+
   fun connect(serverBaseUrl: String) {
     disconnect()
     val wsUrl = toWebSocketUrl(serverBaseUrl)
@@ -86,6 +119,7 @@ class SignalingClient(private val scope: CoroutineScope) {
       _events.tryEmit(SignalingEvent.ServerError("Invalid signaling server URL"))
       return
     }
+    activeServerWsUrl = wsUrl
     _linkState.value = SignalingLinkState.CONNECTING
     val request = Request.Builder().url("$wsUrl/ws/signal/$clientId").build()
 
@@ -94,15 +128,20 @@ class SignalingClient(private val scope: CoroutineScope) {
         request,
         object : WebSocketListener() {
           override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (webSocket !== this@SignalingClient.webSocket) return
             _linkState.value = SignalingLinkState.CONNECTED
             startHeartbeat()
           }
 
           override fun onMessage(webSocket: WebSocket, text: String) {
+            if (webSocket !== this@SignalingClient.webSocket) return
             parseMessage(text)?.let { _events.tryEmit(it) }
           }
 
           override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            if (webSocket !== this@SignalingClient.webSocket) return
+            this@SignalingClient.webSocket = null
+            activeServerWsUrl = null
             _linkState.value = SignalingLinkState.DISCONNECTED
             stopHeartbeat()
             _events.tryEmit(
@@ -111,6 +150,9 @@ class SignalingClient(private val scope: CoroutineScope) {
           }
 
           override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            if (webSocket !== this@SignalingClient.webSocket) return
+            this@SignalingClient.webSocket = null
+            activeServerWsUrl = null
             _linkState.value = SignalingLinkState.DISCONNECTED
             stopHeartbeat()
             _events.tryEmit(SignalingEvent.SocketClosed(reason.ifBlank { "Signaling closed" }))
@@ -121,9 +163,11 @@ class SignalingClient(private val scope: CoroutineScope) {
 
   fun disconnect() {
     stopHeartbeat()
-    webSocket?.close(1000, "Client closed")
+    val oldSocket = webSocket
     webSocket = null
+    activeServerWsUrl = null
     _linkState.value = SignalingLinkState.DISCONNECTED
+    oldSocket?.close(1000, "Client closed")
   }
 
   fun sendRegisterProvider(
@@ -134,6 +178,7 @@ class SignalingClient(private val scope: CoroutineScope) {
     stunEndpoint: String?,
     canForwardPackets: Boolean,
     forwardingMode: String,
+    supportsIpv6: Boolean,
     bandwidthLimitMbps: Int,
   ): Boolean {
     val payload =
@@ -147,6 +192,7 @@ class SignalingClient(private val scope: CoroutineScope) {
         if (!stunEndpoint.isNullOrBlank()) put("stun_endpoint", stunEndpoint)
         put("can_forward_packets", canForwardPackets)
         put("forwarding_mode", forwardingMode)
+        put("supports_ipv6", supportsIpv6)
         put("bandwidth_limit_mbps", bandwidthLimitMbps)
       }
     return send(payload)
@@ -192,6 +238,16 @@ class SignalingClient(private val scope: CoroutineScope) {
 
   fun sendDisconnectSession(): Boolean = send(buildJsonObject { put("type", "disconnect_session") })
 
+  fun sendResumeSession(sessionCode: String, role: String, reconnectSecret: String): Boolean =
+    send(
+      buildJsonObject {
+        put("type", "resume_session")
+        put("session_code", sessionCode.trim().uppercase())
+        put("role", role.trim().lowercase())
+        put("reconnect_secret", reconnectSecret)
+      },
+    )
+
   suspend fun fetchProvidersHttp(serverBaseUrl: String): Result<List<ProviderListing>> =
     withContext(Dispatchers.IO) {
       runCatching {
@@ -202,6 +258,28 @@ class SignalingClient(private val scope: CoroutineScope) {
           val body = resp.body?.string() ?: error("Empty response")
           val root = json.parseToJsonElement(body).jsonObject
           parseProviderArray(root)
+        }
+      }
+    }
+
+  suspend fun validateSessionHttp(serverBaseUrl: String, sessionCode: String): Result<ProviderListing> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        val httpBase = toHttpUrl(serverBaseUrl) ?: error("Invalid server URL")
+        val clean = sessionCode.trim().uppercase()
+        val req = Request.Builder().url("$httpBase/api/sessions/$clean").get().build()
+        httpClient.newCall(req).execute().use { resp ->
+          val body = resp.body?.string().orEmpty()
+          if (!resp.isSuccessful) {
+            val detail =
+              runCatching {
+                json.parseToJsonElement(body).jsonObject["detail"]?.jsonPrimitive?.content
+              }.getOrNull()
+            error(detail?.takeIf { it.isNotBlank() } ?: "HTTP ${resp.code}")
+          }
+          if (body.isBlank()) error("Empty response")
+          val obj = json.parseToJsonElement(body).jsonObject
+          parseProviderObject(obj) ?: error("Malformed session response")
         }
       }
     }
@@ -236,7 +314,10 @@ class SignalingClient(private val scope: CoroutineScope) {
         "provider_registered" ->
           SignalingEvent.ProviderRegistered(
             sessionCode = root["session_code"]?.jsonPrimitive?.content.orEmpty(),
+            forwardingMode = root["forwarding_mode"]?.jsonPrimitive?.content ?: "wireguard_l3",
+            supportsIpv6 = root["supports_ipv6"]?.jsonPrimitive?.booleanOrNull ?: false,
             expiresAtEpochSec = root["expires_at"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
+            reconnectSecret = root["reconnect_secret"]?.jsonPrimitive?.content.orEmpty(),
           )
         "providers_list" -> SignalingEvent.ProvidersUpdated(parseProviderArray(root))
         "request_pending" ->
@@ -244,6 +325,13 @@ class SignalingClient(private val scope: CoroutineScope) {
             sessionCode = root["session_code"]?.jsonPrimitive?.content.orEmpty(),
             requestId = root["request_id"]?.jsonPrimitive?.content.orEmpty(),
             providerName = root["provider_name"]?.jsonPrimitive?.content.orEmpty(),
+            reconnectSecret = root["reconnect_secret"]?.jsonPrimitive?.content.orEmpty(),
+          )
+        "session_resumed" ->
+          SignalingEvent.SessionResumed(
+            sessionCode = root["session_code"]?.jsonPrimitive?.content.orEmpty(),
+            role = root["role"]?.jsonPrimitive?.content.orEmpty(),
+            reconnectSecret = root["reconnect_secret"]?.jsonPrimitive?.content.orEmpty(),
           )
         "incoming_request" ->
           SignalingEvent.IncomingAccessRequest(
@@ -260,45 +348,63 @@ class SignalingClient(private val scope: CoroutineScope) {
           val dnsList =
             root["dns_servers"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content }
               ?: listOf("1.1.1.1", "8.8.8.8")
+          val allowedIps =
+            root["allowed_ips"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content }
+              ?: listOf("0.0.0.0/0")
           SignalingEvent.AccessApproved(
-            TunnelGrant(
-              sessionCode = root["session_code"]?.jsonPrimitive?.content.orEmpty(),
-              sessionToken = root["session_token"]?.jsonPrimitive?.content.orEmpty(),
-              providerName = root["provider_name"]?.jsonPrimitive?.content ?: "Provider",
-              providerPlatform = root["provider_platform"]?.jsonPrimitive?.content ?: "windows",
-              forwardingMode = root["forwarding_mode"]?.jsonPrimitive?.content ?: "wireguard_l3",
-              providerWgPubkey = root["provider_wg_pubkey"]?.jsonPrimitive?.content.orEmpty(),
-              providerDirectEndpoint = root["provider_direct_endpoint"]?.jsonPrimitive?.content,
-              relayEndpoint = root["relay_endpoint"]?.jsonPrimitive?.content.orEmpty(),
-              assignedTunnelIp = root["assigned_tunnel_ip"]?.jsonPrimitive?.content ?: "10.66.0.2/32",
-              providerTunnelIp = root["provider_tunnel_ip"]?.jsonPrimitive?.content ?: "10.66.0.1",
-              dnsServers = dnsList,
-              mtu = root["mtu"]?.jsonPrimitive?.intOrNull ?: 1280,
-              expiresAtEpochSec = root["expires_at"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
-            ),
+            grant =
+              TunnelGrant(
+                sessionCode = root["session_code"]?.jsonPrimitive?.content.orEmpty(),
+                sessionToken = root["session_token"]?.jsonPrimitive?.content.orEmpty(),
+                providerName = root["provider_name"]?.jsonPrimitive?.content ?: "Provider",
+                providerPlatform = root["provider_platform"]?.jsonPrimitive?.content ?: "windows",
+                forwardingMode = root["forwarding_mode"]?.jsonPrimitive?.content ?: "wireguard_l3",
+                supportsIpv6 = root["supports_ipv6"]?.jsonPrimitive?.booleanOrNull ?: false,
+                providerWgPubkey = root["provider_wg_pubkey"]?.jsonPrimitive?.content.orEmpty(),
+                providerDirectEndpoint = root["provider_direct_endpoint"]?.jsonPrimitive?.content,
+                relayEndpoint = root["relay_endpoint"]?.jsonPrimitive?.content.orEmpty(),
+                assignedTunnelIp = root["assigned_tunnel_ip"]?.jsonPrimitive?.content ?: "10.66.0.2/32",
+                assignedTunnelIpv6 = root["assigned_tunnel_ipv6"]?.jsonPrimitive?.content,
+                providerTunnelIp = root["provider_tunnel_ip"]?.jsonPrimitive?.content ?: "10.66.0.1",
+                providerTunnelIpv6 = root["provider_tunnel_ipv6"]?.jsonPrimitive?.content,
+                allowedIps = allowedIps,
+                dnsServers = dnsList,
+                mtu = root["mtu"]?.jsonPrimitive?.intOrNull ?: 1280,
+                expiresAtEpochSec = root["expires_at"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
+              ),
+            reconnectSecret = root["reconnect_secret"]?.jsonPrimitive?.content.orEmpty(),
           )
         }
         "access_rejected" ->
           SignalingEvent.AccessRejected(
             reason = root["reason"]?.jsonPrimitive?.content ?: "Request declined",
+            errorCode = root["error_code"]?.jsonPrimitive?.content,
           )
         "tunnel_authorized" ->
           SignalingEvent.TunnelAuthorized(
             sessionCode = root["session_code"]?.jsonPrimitive?.content.orEmpty(),
             sessionToken = root["session_token"]?.jsonPrimitive?.content.orEmpty(),
-            forwardingMode = root["forwarding_mode"]?.jsonPrimitive?.content ?: "userspace_proxy",
+            forwardingMode = root["forwarding_mode"]?.jsonPrimitive?.content ?: "wireguard_l3",
+            supportsIpv6 = root["supports_ipv6"]?.jsonPrimitive?.booleanOrNull ?: false,
             receiverName = root["receiver_name"]?.jsonPrimitive?.content ?: "Peer",
             receiverPlatform = root["receiver_platform"]?.jsonPrimitive?.content ?: "android",
             receiverWgPubkey = root["receiver_wg_pubkey"]?.jsonPrimitive?.content.orEmpty(),
+            receiverDirectEndpoint = root["receiver_direct_endpoint"]?.jsonPrimitive?.content,
+            receiverTunnelIp = root["receiver_tunnel_ip"]?.jsonPrimitive?.content ?: "10.66.0.2/32",
+            receiverTunnelIpv6 = root["receiver_tunnel_ipv6"]?.jsonPrimitive?.content,
             relayEndpoint = root["relay_endpoint"]?.jsonPrimitive?.content.orEmpty(),
+            activeReceiverCount = root["active_receiver_count"]?.jsonPrimitive?.intOrNull ?: 1,
           )
         "peer_disconnected" ->
           SignalingEvent.PeerDisconnected(
             reason = root["reason"]?.jsonPrimitive?.content ?: "Peer disconnected",
+            receiverWgPubkey = root["receiver_wg_pubkey"]?.jsonPrimitive?.content,
+            remainingPeers = root["remaining_peers"]?.jsonPrimitive?.intOrNull,
           )
         "error" ->
           SignalingEvent.ServerError(
             message = root["message"]?.jsonPrimitive?.content ?: "Signaling error",
+            errorCode = root["error_code"]?.jsonPrimitive?.content,
           )
         else -> null
       }
@@ -306,21 +412,23 @@ class SignalingClient(private val scope: CoroutineScope) {
 
   private fun parseProviderArray(root: JsonObject): List<ProviderListing> {
     val arr = root["providers"]?.jsonArray ?: return emptyList()
-    return arr.mapNotNull { elem ->
-      val obj = elem.jsonObject
-      val code = obj["session_code"]?.jsonPrimitive?.content ?: return@mapNotNull null
-      ProviderListing(
-        sessionCode = code,
-        deviceName = obj["device_name"]?.jsonPrimitive?.content ?: "Provider",
-        platform = obj["platform"]?.jsonPrimitive?.content ?: "windows",
-        connectionType = obj["connection_type"]?.jsonPrimitive?.content ?: "Unknown",
-        locationLabel = obj["location_label"]?.jsonPrimitive?.content ?: "Remote",
-        canForwardPackets = obj["can_forward_packets"]?.jsonPrimitive?.booleanOrNull ?: true,
-        forwardingMode = obj["forwarding_mode"]?.jsonPrimitive?.content ?: "wireguard_l3",
-        bandwidthLimitMbps = obj["bandwidth_limit_mbps"]?.jsonPrimitive?.intOrNull ?: 50,
-        isBusy = obj["is_busy"]?.jsonPrimitive?.booleanOrNull ?: false,
-      )
-    }
+    return arr.mapNotNull { elem -> parseProviderObject(elem.jsonObject) }
+  }
+
+  private fun parseProviderObject(obj: JsonObject): ProviderListing? {
+    val code = obj["session_code"]?.jsonPrimitive?.content ?: return null
+    return ProviderListing(
+      sessionCode = code,
+      deviceName = obj["device_name"]?.jsonPrimitive?.content ?: "Provider",
+      platform = obj["platform"]?.jsonPrimitive?.content ?: "windows",
+      connectionType = obj["connection_type"]?.jsonPrimitive?.content ?: "Unknown",
+      locationLabel = obj["location_label"]?.jsonPrimitive?.content ?: "Remote",
+      canForwardPackets = obj["can_forward_packets"]?.jsonPrimitive?.booleanOrNull ?: true,
+      forwardingMode = obj["forwarding_mode"]?.jsonPrimitive?.content ?: "wireguard_l3",
+      supportsIpv6 = obj["supports_ipv6"]?.jsonPrimitive?.booleanOrNull ?: false,
+      bandwidthLimitMbps = obj["bandwidth_limit_mbps"]?.jsonPrimitive?.intOrNull ?: 50,
+      isBusy = obj["is_busy"]?.jsonPrimitive?.booleanOrNull ?: false,
+    )
   }
 
   companion object {

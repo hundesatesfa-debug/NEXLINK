@@ -16,21 +16,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.outlined.DataUsage
-import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.MonitorHeart
+import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Speed
-import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -50,42 +47,43 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
-import com.example.network.ConnectionHistoryItem
 import com.example.network.ConnectionPhase
 import com.example.ui.NexlinkUiState
-import com.example.ui.components.PublicIpVerificationCard
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TelemetryMetricCard
 import com.example.ui.components.UplinkSummaryCard
 import com.example.ui.components.formatBytes
 import com.example.ui.components.formatDuration
 import com.example.ui.components.formatRate
-import com.example.ui.theme.MonoFontFamily
 
 @Composable
 fun DashboardScreen(
   state: NexlinkUiState,
   onNavigateToShare: () -> Unit,
   onNavigateToFind: () -> Unit,
+  onNavigateToActiveConnection: () -> Unit,
+  onNavigateToHistory: () -> Unit,
+  onNavigateToDiagnostics: () -> Unit,
   onRefreshUplink: () -> Unit,
-  onVerifyIp: () -> Unit,
   onDisconnect: () -> Unit,
-  onClearHistory: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val isSessionActive =
+    state.phase != ConnectionPhase.Idle && state.phase !is ConnectionPhase.Error
+
   LazyColumn(
     modifier = modifier.fillMaxSize(),
     contentPadding = PaddingValues(16.dp),
     verticalArrangement = Arrangement.spacedBy(16.dp),
   ) {
-    // Hero branding card with generated artwork
+    // Hero branding card
     item {
       Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(22.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
       ) {
-        Box(modifier = Modifier.fillMaxWidth().height(188.dp)) {
+        Box(modifier = Modifier.fillMaxWidth().height(180.dp)) {
           Image(
             painter = painterResource(id = R.drawable.img_nexlink_hero_1796751441101),
             contentDescription = stringResource(R.string.cd_hero_topology),
@@ -97,12 +95,7 @@ fun DashboardScreen(
               Modifier.fillMaxSize()
                 .background(
                   Brush.horizontalGradient(
-                    colors =
-                      listOf(
-                        Color(0xEE07101E),
-                        Color(0xBF07101E),
-                        Color(0x5507101E),
-                      ),
+                    colors = listOf(Color(0xEE07101E), Color(0xBF07101E), Color(0x5507101E)),
                   ),
                 ),
           )
@@ -133,8 +126,8 @@ fun DashboardScreen(
                     fontWeight = FontWeight.Bold,
                   )
                   Text(
-                    text = "WireGuard Remote Gateway",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = if (state.nativeGatewayAvailable) "WireGuard L3 Bidirectional" else "Encrypted Remote Link",
+                    style = MaterialTheme.typography.bodySmall,
                     color = Color(0xFFB5C7E0),
                   )
                 }
@@ -148,8 +141,8 @@ fun DashboardScreen(
                   when (val p = state.phase) {
                     is ConnectionPhase.ReceiverConnected -> "Browsing via ${p.providerName}"
                     is ConnectionPhase.ProviderServing -> "Forwarding ${p.receiverName}"
-                    is ConnectionPhase.ProviderAdvertising -> "Code ${p.sessionCode} ready"
-                    else -> "Long-Distance Encrypted Internet Bridge"
+                    is ConnectionPhase.ProviderAdvertising -> "Code ${p.sessionCode} Ready"
+                    else -> "Share or Receive Internet Anywhere"
                   },
                 style = MaterialTheme.typography.headlineSmall,
                 color = Color.White,
@@ -157,9 +150,16 @@ fun DashboardScreen(
                 overflow = TextOverflow.Ellipsis,
               )
               Text(
-                text = "Route traffic across cities with Curve25519 + ChaCha20-Poly1305 tunneling.",
+                text =
+                  if (state.settings.signalingServerUrl.isBlank()) {
+                    "Configure backend URL in Settings or scan a provider QR code."
+                  } else {
+                    "Backend ready • ${state.settings.locationLabel}"
+                  },
                 style = MaterialTheme.typography.bodyMedium,
                 color = Color(0xFFC8D7EB),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
               )
             }
           }
@@ -167,7 +167,7 @@ fun DashboardScreen(
       }
     }
 
-    // Primary Actions: Share Internet & Find Internet
+    // Unmistakable Primary Role Buttons
     item {
       Row(
         modifier = Modifier.fillMaxWidth(),
@@ -176,8 +176,8 @@ fun DashboardScreen(
         Button(
           onClick = onNavigateToShare,
           modifier =
-            Modifier.weight(1f).height(56.dp).minimumInteractiveComponentSize().testTag("share_internet_button"),
-          shape = RoundedCornerShape(16.dp),
+            Modifier.weight(1f).height(64.dp).minimumInteractiveComponentSize().testTag("share_internet_button"),
+          shape = RoundedCornerShape(18.dp),
           colors =
             ButtonDefaults.buttonColors(
               containerColor = MaterialTheme.colorScheme.secondary,
@@ -188,6 +188,8 @@ fun DashboardScreen(
           Spacer(modifier = Modifier.width(8.dp))
           Text(
             text = stringResource(R.string.action_share_internet),
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Bold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
@@ -196,8 +198,8 @@ fun DashboardScreen(
         Button(
           onClick = onNavigateToFind,
           modifier =
-            Modifier.weight(1f).height(56.dp).minimumInteractiveComponentSize().testTag("find_internet_button"),
-          shape = RoundedCornerShape(16.dp),
+            Modifier.weight(1f).height(64.dp).minimumInteractiveComponentSize().testTag("find_internet_button"),
+          shape = RoundedCornerShape(18.dp),
           colors =
             ButtonDefaults.buttonColors(
               containerColor = MaterialTheme.colorScheme.primary,
@@ -208,6 +210,8 @@ fun DashboardScreen(
           Spacer(modifier = Modifier.width(8.dp))
           Text(
             text = stringResource(R.string.action_find_internet),
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Bold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
@@ -215,208 +219,103 @@ fun DashboardScreen(
       }
     }
 
-    if (state.phase != ConnectionPhase.Idle && state.phase !is ConnectionPhase.Error) {
+    // Active Session Quick-Jump Card
+    if (isSessionActive) {
       item {
-        OutlinedButton(
-          onClick = onDisconnect,
-          modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().testTag("dashboard_disconnect_button"),
-          shape = RoundedCornerShape(14.dp),
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(18.dp),
+          color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary),
         ) {
-          Text("Terminate Active Session / Tunnel")
+          Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = "Active Session • ${formatDuration(state.telemetry.durationSeconds)}",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.secondary,
+                fontWeight = FontWeight.SemiBold,
+              )
+              Text(
+                text = formatBytes(state.telemetry.sessionRxBytes + state.telemetry.sessionTxBytes),
+                style = MaterialTheme.typography.labelLarge,
+              )
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+              Button(
+                onClick = onNavigateToActiveConnection,
+                modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("open_active_connection_button"),
+                shape = RoundedCornerShape(12.dp),
+              ) {
+                Icon(imageVector = Icons.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Live Monitor")
+              }
+              OutlinedButton(
+                onClick = onDisconnect,
+                modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("dashboard_disconnect_button"),
+                shape = RoundedCornerShape(12.dp),
+              ) {
+                Text("Disconnect")
+              }
+            }
+          }
         }
       }
     }
 
-    // Uplink summary
+    // Uplink Summary
     item {
       UplinkSummaryCard(uplink = state.uplink, onRefresh = onRefreshUplink)
     }
 
-    // Live Telemetry Grid
+    // Compact Live Telemetry
     item {
-      Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-          TelemetryMetricCard(
-            title = "Live Speed",
-            value = formatRate(state.telemetry.downloadBytesPerSec),
-            subtitle = "Up ${formatRate(state.telemetry.uploadBytesPerSec)}",
-            icon = Icons.Outlined.Speed,
-            accentColor = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.weight(1f),
-          )
-          TelemetryMetricCard(
-            title = "Data Usage",
-            value = formatBytes(state.telemetry.sessionRxBytes + state.telemetry.sessionTxBytes),
-            subtitle = "Rx ${formatBytes(state.telemetry.sessionRxBytes)}",
-            icon = Icons.Outlined.DataUsage,
-            accentColor = MaterialTheme.colorScheme.secondary,
-            modifier = Modifier.weight(1f),
-          )
-        }
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-          TelemetryMetricCard(
-            title = "Session Time",
-            value = formatDuration(state.telemetry.durationSeconds),
-            subtitle = "Signaling: ${state.signalingState.name.lowercase()}",
-            icon = Icons.Outlined.Timer,
-            accentColor = MaterialTheme.colorScheme.tertiary,
-            modifier = Modifier.weight(1f),
-          )
-          val peerTitle =
-            when (val p = state.phase) {
-              is ConnectionPhase.ReceiverConnected -> p.providerName
-              is ConnectionPhase.ProviderServing -> p.receiverName
-              is ConnectionPhase.ProviderAdvertising -> "Code ${p.sessionCode}"
-              else -> "No Peer"
-            }
-          val peerSub =
-            when (val p = state.phase) {
-              is ConnectionPhase.ReceiverConnected -> p.assignedTunnelIp
-              is ConnectionPhase.ProviderServing -> p.receiverPlatform
-              else -> "Awaiting link"
-            }
-          TelemetryMetricCard(
-            title = "Peer Device",
-            value = peerTitle,
-            subtitle = peerSub,
-            icon = Icons.Outlined.Devices,
-            accentColor = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.weight(1f),
-          )
-        }
-      }
-    }
-
-    // Exit IP Verification Card
-    item {
-      PublicIpVerificationCard(
-        baselineIp = state.baselinePublicIp,
-        currentIp = state.currentPublicIp,
-        isChecking = state.isCheckingIp,
-        ipError = state.ipError,
-        isTunnelActive = state.phase is ConnectionPhase.ReceiverConnected,
-        onVerify = onVerifyIp,
-      )
-    }
-
-    // Connection History
-    item {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-      ) {
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          Icon(
-            imageVector = Icons.Outlined.History,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-          )
-          Text(
-            text = "Connection History",
-            style = MaterialTheme.typography.titleLarge,
-          )
-        }
-        if (state.history.isNotEmpty()) {
-          IconButton(
-            onClick = onClearHistory,
-            modifier = Modifier.minimumInteractiveComponentSize().testTag("clear_history_button"),
-          ) {
-            Icon(
-              imageVector = Icons.Outlined.DeleteOutline,
-              contentDescription = "Clear history",
-              tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
-        }
-      }
-    }
-
-    if (state.history.isEmpty()) {
-      item {
-        Surface(
-          modifier = Modifier.fillMaxWidth(),
-          shape = RoundedCornerShape(16.dp),
-          color = MaterialTheme.colorScheme.surfaceVariant,
-          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-        ) {
-          Column(
-            modifier = Modifier.padding(20.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-          ) {
-            Icon(
-              imageVector = Icons.Outlined.History,
-              contentDescription = null,
-              tint = MaterialTheme.colorScheme.onSurfaceVariant,
-              modifier = Modifier.size(28.dp),
-            )
-            Text(
-              text = "No completed sessions yet",
-              style = MaterialTheme.typography.titleMedium,
-            )
-            Text(
-              text = "Completed Share or Find WireGuard tunnels will log duration, bytes transferred, and verified exit IP here.",
-              style = MaterialTheme.typography.bodyMedium,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
-        }
-      }
-    } else {
-      items(state.history, key = { it.id }) { item ->
-        HistoryItemRow(item = item)
-      }
-    }
-  }
-}
-
-@Composable
-private fun HistoryItemRow(item: ConnectionHistoryItem) {
-  Surface(
-    modifier = Modifier.fillMaxWidth(),
-    shape = RoundedCornerShape(14.dp),
-    color = MaterialTheme.colorScheme.surfaceVariant,
-    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-  ) {
-    Row(
-      modifier = Modifier.padding(14.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(
-          text = "${item.role} • ${item.peerName}",
-          style = MaterialTheme.typography.titleMedium,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
+      Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        TelemetryMetricCard(
+          title = "Live Speed",
+          value = formatRate(state.telemetry.downloadBytesPerSec),
+          subtitle = "Up ${formatRate(state.telemetry.uploadBytesPerSec)}",
+          icon = Icons.Outlined.Speed,
+          accentColor = MaterialTheme.colorScheme.primary,
+          modifier = Modifier.weight(1f),
         )
-        Text(
-          text = "Code ${item.sessionCode} • ${formatDuration(item.durationSeconds)} • ${formatBytes(item.totalBytes)}",
-          style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        TelemetryMetricCard(
+          title = "Data Usage",
+          value = formatBytes(state.telemetry.sessionRxBytes + state.telemetry.sessionTxBytes),
+          subtitle = "Rx ${formatBytes(state.telemetry.sessionRxBytes)}",
+          icon = Icons.Outlined.DataUsage,
+          accentColor = MaterialTheme.colorScheme.secondary,
+          modifier = Modifier.weight(1f),
         )
       }
-      if (!item.exitIpVerified.isNullOrBlank()) {
-        Surface(
-          shape = RoundedCornerShape(8.dp),
-          color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f),
+    }
+
+    // Quick Access to History & Diagnostics
+    item {
+      Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        OutlinedButton(
+          onClick = onNavigateToHistory,
+          modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("open_history_button"),
+          shape = RoundedCornerShape(14.dp),
         ) {
-          Text(
-            text = item.exitIpVerified,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.secondary,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-          )
+          Icon(imageVector = Icons.Outlined.History, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("History (${state.history.size})")
+        }
+        OutlinedButton(
+          onClick = onNavigateToDiagnostics,
+          modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("open_diagnostics_button"),
+          shape = RoundedCornerShape(14.dp),
+        ) {
+          Icon(imageVector = Icons.Outlined.MonitorHeart, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          val issueCount = state.diagnosticIssues.size
+          Text(if (issueCount > 0) "Health ($issueCount)" else "Diagnostics")
         }
       }
     }

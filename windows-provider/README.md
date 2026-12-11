@@ -1,26 +1,38 @@
-# NEXLINK Windows Provider & Receiver Gateway
+# NEXLINK Windows Desktop Controller & Gateway
 
-The Windows gateway enables a Windows 10/11 laptop or desktop (e.g., in **Shashamane**) with Wi-Fi or Ethernet (no SIM card required) to act as an encrypted WireGuard internet gateway for remote Android or Windows receivers (e.g., in **Haramaya**).
+The Windows application enables any Windows 10/11 laptop or desktop (no SIM card required) to act as either an **Internet Provider** (sharing Wi-Fi or Ethernet globally, up to 5 concurrent L3 receivers) or an **Internet Receiver** (full-device Wintun L3 dual-stack IPv4/IPv6 routing).
 
-## Option A: Native WireGuard for Windows + PowerShell NAT Gateway (Recommended for Phase 1 Production Test)
+## Zero-PowerShell Desktop Mode (Default)
 
-Using WireGuard for Windows (`wireguard.exe`) + Windows `New-NetNat` ensures full kernel-speed IPv4 forwarding and DNS resolution out of your Windows Wi-Fi/Ethernet adapter while blocking access to your private LAN:
+Double-click **`nexlink-gateway.exe`** (or install via `NEXLINK-Setup.exe`) without CLI arguments to launch the graphical Desktop Controller:
 
-1. Install **WireGuard for Windows** (`https://www.wireguard.com/install/`).
-2. Enable IPv4 forwarding and NAT on Windows (PowerShell as Administrator):
-   ```powershell
-   Set-NetIPInterface -Forwarding Enabled
-   New-NetNat -Name "NexlinkGatewayNAT" -InternalIPInterfaceAddressPrefix "10.66.0.0/24"
-   # Block receiver from accessing local LAN subnets (only allow internet exit)
-   New-NetFirewallRule -DisplayName "NEXLINK Block LAN" -Direction Outbound -InterfaceAlias "NexlinkProvider" -RemoteAddress 192.168.0.0/16,10.0.0.0/8,172.16.0.0/12 -Action Block
-   ```
-3. Run the Go signaling gateway (`nexlink-gateway.exe`) to register with the FastAPI backend, approve incoming requests from the Haramaya Android app, and apply peer keys + UDP relay endpoints dynamically.
+1. **Automatic Uplink & IPv6 Detection**: Detects the active Windows Wi-Fi, Ethernet, or Mobile interface automatically and persists configuration to `%APPDATA%\NEXLINK\config.json`.
+2. **Share Internet (Provider)**: Generates a temporary 6-character code, lets you approve/reject incoming receivers, monitors live TCP/UDP/QUIC flows, and recovers automatically across WebSocket hiccups via `resume_session`.
+3. **Receive Internet (Receiver)**: Enter any 6-character session code or `nexlink://join?...` link. Includes one-click automatic download/extraction of official **`wintun.dll`** and one-click UAC elevation (`runas`) when creating the Wintun system adapter.
+4. **Built-in Diagnostics**: Verifies signaling `/api/health`, UDP relay round-trip reachability (`/api/relay-probe` across ports `41000–41200`), STUN endpoint, and verified Public Exit IP.
 
-## Option B: Build the Go Userspace Gateway
+## Building & Packaging on Windows
 
 ```powershell
 cd windows-provider
-go mod tidy
-go build -o nexlink-gateway.exe .
-.\nexlink-gateway.exe -server ws://<BACKEND_HOST>:8000 -location "Shashamane, ET" -uplink "Wi-Fi"
+.\build_windows_release.ps1
+```
+
+Or build the single binary manually:
+
+```powershell
+cd windows-provider
+go build -trimpath -ldflags="-s -w" -o nexlink-gateway.exe .
+```
+
+To generate `NEXLINK-Setup.exe`, compile `windows-provider/nexlink-installer.iss` with Inno Setup 6.
+
+## Headless CLI Mode (Optional)
+
+```powershell
+# Share internet:
+.\nexlink-gateway.exe -mode provider -server https://<BACKEND_HOST> -location "Shashamane, ET"
+
+# Receive internet (requires Administrator + wintun.dll):
+.\nexlink-gateway.exe -mode receiver -code <SESSION_CODE> -server https://<BACKEND_HOST>
 ```
